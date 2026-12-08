@@ -1,111 +1,216 @@
 <?php
-declare(strict_types=1);
-require_once __DIR__ . '/../../includes/auth.php';
-require_role('admin');
 require_once __DIR__ . '/../../config/database.php';
+require_once __DIR__ . '/../../includes/auth.php';
+require_once __DIR__ . '/../../includes/helpers.php';
 
-$q        = trim($_GET['q'] ?? '');
+requireRole('admin');
+
+$pageTitle = 'Monitoring Temuan Kerusakan';
+include __DIR__ . '/../../includes/header.php';
+
+// Menangkap parameter filter dari URL
+$search = trim($_GET['search'] ?? '');
 $priority = $_GET['priority'] ?? '';
-$status   = $_GET['status'] ?? '';
-$allowedPriority = ['low','medium','high','critical'];
-$allowedStatus   = ['open','in_progress','completed','not_actionable'];
-if ($priority !== '' && !in_array($priority, $allowedPriority, true)) $priority = '';
-if ($status !== '' && !in_array($status, $allowedStatus, true)) $status = '';
+$statusFilter = $_GET['status'] ?? '';
 
-$sql = "SELECT f.*, i.inspection_number, i.title AS inspection_title,
-               b.name AS building_name, u.name AS assignee_name
-        FROM inspection_findings f
-        JOIN inspections i ON i.id = f.inspection_id
-        JOIN buildings b   ON b.id = i.building_id
-        JOIN users u       ON u.id = i.assigned_user_id
-        WHERE 1=1";
+// Query dasar dengan JOIN
+$query = "
+    SELECT f.*, i.inspection_number, b.name AS building_name,
+           (SELECT COUNT(*) FROM finding_photos WHERE finding_id = f.id) as photo_count
+    FROM inspection_findings f
+    JOIN inspections i ON i.id = f.inspection_id
+    JOIN buildings b ON b.id = i.building_id
+    WHERE 1=1
+";
 $params = [];
-if ($q !== '') {
-    $sql .= " AND (f.title LIKE :q OR f.location_description LIKE :q OR b.name LIKE :q)";
-    $params['q'] = "%$q%";
+
+// FIX: gunakan placeholder berbeda untuk setiap LIKE agar tidak kena
+// "Invalid parameter number" saat ATTR_EMULATE_PREPARES = false
+if ($search !== '') {
+    $query .= " AND (f.title LIKE :search1 OR b.name LIKE :search2 OR f.location_description LIKE :search3)";
+    $params['search1'] = "%$search%";
+    $params['search2'] = "%$search%";
+    $params['search3'] = "%$search%";
 }
-if ($priority !== '') { $sql .= " AND f.priority = :pr"; $params['pr'] = $priority; }
-if ($status !== '')   { $sql .= " AND f.follow_up_status = :st"; $params['st'] = $status; }
-$sql .= " ORDER BY FIELD(f.priority,'critical','high','medium','low'), f.created_at DESC LIMIT 500";
+if ($priority !== '') {
+    $query .= " AND f.priority = :priority";
+    $params['priority'] = $priority;
+}
+if ($statusFilter !== '') {
+    $query .= " AND f.follow_up_status = :status";
+    $params['status'] = $statusFilter;
+}
 
-$stmt = $pdo->prepare($sql);
+$query .= " ORDER BY CASE f.priority WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, f.created_at DESC";
+
+$stmt = $pdo->prepare($query);
 $stmt->execute($params);
-$rows = $stmt->fetchAll();
+$findings = $stmt->fetchAll();
 
-$pageTitle = 'Semua Temuan';
-require_once __DIR__ . '/../../includes/header.php';
-require_once __DIR__ . '/../../includes/admin-sidebar.php';
+// Hitung statistik
+$totalCount = count($findings);
+$criticalCount = (int)$pdo->query("SELECT COUNT(*) FROM inspection_findings WHERE priority IN ('critical', 'high')")->fetchColumn();
+$openCount = (int)$pdo->query("SELECT COUNT(*) FROM inspection_findings WHERE follow_up_status = 'open'")->fetchColumn();
+$completedCount = (int)$pdo->query("SELECT COUNT(*) FROM inspection_findings WHERE follow_up_status = 'completed'")->fetchColumn();
 ?>
-<style>
-.stat-pill { display:inline-block; padding:.15rem .55rem; border-radius:999px; font-size:.75rem; font-weight:600; }
-.pill-open { background:#fee2e2; color:#991b1b; }
-.pill-in_progress { background:#fef3c7; color:#92400e; }
-.pill-completed { background:#dcfce7; color:#166534; }
-.pill-not_actionable { background:#e5e7eb; color:#374151; }
-.badge-low { background:#e0f2fe; color:#075985; }
-.badge-medium { background:#fef9c3; color:#854d0e; }
-.badge-high { background:#fed7aa; color:#9a3412; }
-.badge-critical { background:#fecaca; color:#991b1b; font-weight:700; }
-</style>
 
-<div class="container-fluid py-4">
-  <h1 class="h4 mb-3">Semua Temuan Kerusakan</h1>
-
-  <form method="get" class="row g-2 mb-3">
-    <div class="col-md-4">
-      <input name="q" value="<?= e($q) ?>" class="form-control" placeholder="Cari judul / lokasi / bangunan">
+<div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4">
+    <div>
+        <h4 class="fw-bold mb-1">Daftar Temuan Kerusakan Bangunan</h4>
+        <p class="text-muted small mb-0">Pantau seluruh anomali fisik, kerusakan struktural, dan mitigasi resiko bangunan.</p>
     </div>
-    <div class="col-md-3">
-      <select name="priority" class="form-select">
-        <option value="">— Semua prioritas —</option>
-        <?php foreach ($allowedPriority as $p): ?>
-          <option value="<?= $p ?>" <?= $priority === $p ? 'selected' : '' ?>><?= strtoupper($p) ?></option>
-        <?php endforeach; ?>
-      </select>
-    </div>
-    <div class="col-md-3">
-      <select name="status" class="form-select">
-        <option value="">— Semua status —</option>
-        <?php foreach ($allowedStatus as $st): ?>
-          <option value="<?= $st ?>" <?= $status === $st ? 'selected' : '' ?>><?= str_replace('_',' ',$st) ?></option>
-        <?php endforeach; ?>
-      </select>
-    </div>
-    <div class="col-md-2">
-      <button class="btn btn-primary w-100"><i class="fas fa-filter"></i> Filter</button>
-    </div>
-  </form>
-
-  <div class="card shadow-sm">
-    <div class="table-responsive">
-      <table class="table table-hover mb-0 align-middle">
-        <thead class="table-light">
-          <tr>
-            <th>Inspeksi</th><th>Bangunan</th><th>Petugas</th><th>Judul</th>
-            <th>Lokasi</th><th>Prioritas</th><th>Status</th><th></th>
-          </tr>
-        </thead>
-        <tbody>
-        <?php if (!$rows): ?>
-          <tr><td colspan="8" class="text-center text-muted py-4">Tidak ada data.</td></tr>
-        <?php else: foreach ($rows as $r): ?>
-          <tr>
-            <td><?= e($r['inspection_number']) ?></td>
-            <td><?= e($r['building_name']) ?></td>
-            <td><?= e($r['assignee_name']) ?></td>
-            <td><?= e($r['title']) ?></td>
-            <td><?= e($r['location_description']) ?></td>
-            <td><span class="badge badge-<?= e($r['priority']) ?>"><?= strtoupper($r['priority']) ?></span></td>
-            <td><span class="stat-pill pill-<?= e($r['follow_up_status']) ?>"><?= e(str_replace('_',' ',$r['follow_up_status'])) ?></span></td>
-            <td class="text-end">
-              <a href="<?= BASE_URL ?>/admin/findings/show.php?id=<?= (int)$r['id'] ?>"
-                 class="btn btn-sm btn-outline-primary">Detail</a>
-            </td>
-          </tr>
-        <?php endforeach; endif; ?>
-        </tbody>
-      </table>
-    </div>
-  </div>
 </div>
-<?php require_once __DIR__ . '/../../includes/footer.php'; ?>
+
+<!-- 4 Kartu Metrik Temuan -->
+<div class="row g-3 mb-4">
+    <div class="col-sm-6 col-md-3">
+        <div class="card border-0 shadow-sm border-start border-4 border-danger">
+            <div class="card-body">
+                <div class="text-muted small fw-bold text-uppercase">Prioritas Tinggi/Kritis</div>
+                <div class="fs-3 fw-bold text-danger"><?= $criticalCount ?> Kasus</div>
+            </div>
+        </div>
+    </div>
+    <div class="col-sm-6 col-md-3">
+        <div class="card border-0 shadow-sm border-start border-4 border-warning">
+            <div class="card-body">
+                <div class="text-muted small fw-bold text-uppercase">Status Open (Baru)</div>
+                <div class="fs-3 fw-bold text-warning"><?= $openCount ?> Temuan</div>
+            </div>
+        </div>
+    </div>
+    <div class="col-sm-6 col-md-3">
+        <div class="card border-0 shadow-sm border-start border-4 border-success">
+            <div class="card-body">
+                <div class="text-muted small fw-bold text-uppercase">Telah Diselesaikan</div>
+                <div class="fs-3 fw-bold text-success"><?= $completedCount ?> Selesai</div>
+            </div>
+        </div>
+    </div>
+    <div class="col-sm-6 col-md-3">
+        <div class="card border-0 shadow-sm border-start border-4 border-primary">
+            <div class="card-body">
+                <div class="text-muted small fw-bold text-uppercase">Total Seluruh Temuan</div>
+                <div class="fs-3 fw-bold text-dark"><?= (int)$pdo->query("SELECT COUNT(*) FROM inspection_findings")->fetchColumn() ?> Terdata</div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<div class="card border-0 shadow-sm mb-4">
+    <div class="card-body py-3">
+        <form method="GET" class="row g-2 align-items-center">
+            <div class="col-md-5">
+                <div class="input-group">
+                    <span class="input-group-text bg-light border-end-0"><i class="bi bi-search text-muted"></i></span>
+                    <input type="text" name="search" class="form-control border-start-0 bg-light" placeholder="Cari judul temuan, lokasi, atau bangunan..." value="<?= htmlspecialchars($search) ?>">
+                </div>
+            </div>
+            <div class="col-md-3">
+                <select name="priority" class="form-select bg-light">
+                    <option value="">Semua Tingkat Prioritas</option>
+                    <option value="critical" <?= $priority === 'critical' ? 'selected' : '' ?>>Kritis (Critical)</option>
+                    <option value="high" <?= $priority === 'high' ? 'selected' : '' ?>>Tinggi (High)</option>
+                    <option value="medium" <?= $priority === 'medium' ? 'selected' : '' ?>>Sedang (Medium)</option>
+                    <option value="low" <?= $priority === 'low' ? 'selected' : '' ?>>Rendah (Low)</option>
+                </select>
+            </div>
+            <div class="col-md-2">
+                <select name="status" class="form-select bg-light">
+                    <option value="">Semua Status</option>
+                    <option value="open" <?= $statusFilter === 'open' ? 'selected' : '' ?>>Open (Baru)</option>
+                    <option value="in_progress" <?= $statusFilter === 'in_progress' ? 'selected' : '' ?>>In Progress</option>
+                    <option value="completed" <?= $statusFilter === 'completed' ? 'selected' : '' ?>>Completed</option>
+                </select>
+            </div>
+            <div class="col-md-2 d-flex gap-2">
+                <button type="submit" class="btn btn-dark w-100">Filter</button>
+                <?php if ($search !== '' || $priority !== '' || $statusFilter !== ''): ?>
+                    <a href="index.php" class="btn btn-outline-danger" title="Reset"><i class="bi bi-x-lg"></i></a>
+                <?php endif; ?>
+            </div>
+        </form>
+    </div>
+</div>
+
+<div class="card border-0 shadow-sm">
+    <div class="card-header bg-white py-3 border-bottom d-flex justify-content-between align-items-center">
+        <h5 class="mb-0 fw-semibold text-dark">Data Temuan Kerusakan</h5>
+        <span class="badge bg-light text-muted border"><?= count($findings) ?> Temuan Ditemukan</span>
+    </div>
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="table-light">
+                    <tr>
+                        <th class="ps-4">Prioritas</th>
+                        <th>Judul & Lokasi Kerusakan</th>
+                        <th>Bangunan</th>
+                        <th>Status Penanganan</th>
+                        <th>Tanggal</th>
+                        <th class="text-end pe-4">Aksi</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php if (empty($findings)): ?>
+                        <tr>
+                            <td colspan="6" class="text-center py-5 text-muted">
+                                <i class="bi bi-shield-check text-success fs-1 d-block mb-2"></i>
+                                Tidak ada data temuan yang sesuai dengan filter pencarian.
+                            </td>
+                        </tr>
+                    <?php else: ?>
+                        <?php foreach ($findings as $f): ?>
+                        <tr>
+                            <td class="ps-4">
+                                <?php 
+                                    $prioBadge = 'secondary';
+                                    if($f['priority'] == 'critical') $prioBadge = 'danger';
+                                    elseif($f['priority'] == 'high') $prioBadge = 'warning text-dark';
+                                    elseif($f['priority'] == 'medium') $prioBadge = 'info text-dark';
+                                ?>
+                                <span class="badge bg-<?= $prioBadge ?> px-2 py-1"><?= strtoupper($f['priority']) ?></span>
+                            </td>
+                            <td>
+                                <div class="fw-bold text-dark"><?= htmlspecialchars($f['title']) ?></div>
+                                <small class="text-muted"><i class="bi bi-geo-alt text-danger me-1"></i><?= htmlspecialchars($f['location_description']) ?></small>
+                                <?php if ($f['photo_count'] > 0): ?>
+                                    <span class="badge bg-light text-primary border small ms-1"><i class="bi bi-image me-1"></i><?= $f['photo_count'] ?></span>
+                                <?php endif; ?>
+                            </td>
+                            <td>
+                                <div class="fw-medium text-dark"><?= htmlspecialchars($f['building_name']) ?></div>
+                                <small class="font-monospace text-muted"><?= htmlspecialchars($f['inspection_number']) ?></small>
+                            </td>
+                            <td>
+                                <?php 
+                                    $stBadge = 'secondary';
+                                    if ($f['follow_up_status'] === 'open') $stBadge = 'danger';
+                                    elseif ($f['follow_up_status'] === 'in_progress') $stBadge = 'warning text-dark';
+                                    elseif ($f['follow_up_status'] === 'completed') $stBadge = 'success';
+                                ?>
+                                <span class="badge bg-<?= $stBadge ?> px-2 py-1">
+                                    <?= str_replace('_', ' ', strtoupper($f['follow_up_status'])) ?>
+                                </span>
+                            </td>
+                            <td class="small text-muted"><?= date('d M Y', strtotime($f['created_at'])) ?></td>
+                            <td class="text-end pe-4">
+                                <div class="btn-group">
+                                    <a href="show.php?id=<?= $f['id'] ?>" class="btn btn-sm btn-outline-info" title="Lihat Detail">
+                                        <i class="bi bi-eye"></i> Detail
+                                    </a>
+                                    <a href="<?= BASE_URL ?>admin/follow-ups/update.php?id=<?= $f['id'] ?>" class="btn btn-sm btn-outline-primary" title="Tindak Lanjut">
+                                        <i class="bi bi-tools"></i>
+                                    </a>
+                                </div>
+                            </td>
+                        </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<?php include __DIR__ . '/../../includes/footer.php'; ?>

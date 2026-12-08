@@ -1,77 +1,98 @@
 <?php
-declare(strict_types=1);
-session_start();
-require_once __DIR__ . '/../../includes/auth.php';
-require_role('admin');
-require_once __DIR__ . '/../../config/database.php';
+require_once __DIR__ . '/../../config/app.php';
+requireRole('admin');
 
-$id = (int)($_GET['id'] ?? 0);
-$stmt = $pdo->prepare('SELECT * FROM buildings WHERE id = ?');
+$id = (int) ($_GET['id'] ?? 0);
+
+// PROSES UPDATE DATA
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    verifyCsrf();
+    
+    $code = trim($_POST['code'] ?? '');
+    $name = trim($_POST['name'] ?? '');
+    $type = trim($_POST['building_type'] ?? '');
+    $address = trim($_POST['address'] ?? '');
+    $status = $_POST['status'] ?? 'active';
+
+    if (empty($code) || empty($name) || empty($address)) {
+        setFlash('danger', 'Kode, Nama, dan Alamat wajib diisi.');
+    } else {
+        try {
+            $stmt = $pdo->prepare("UPDATE buildings SET code = ?, name = ?, building_type = ?, address = ?, status = ? WHERE id = ?");
+            $stmt->execute([$code, $name, $type, $address, $status, $id]);
+            
+            setFlash('success', 'Data bangunan berhasil diperbarui.');
+            header('Location: index.php');
+            exit;
+        } catch (PDOException $e) {
+            setFlash('danger', 'Gagal memperbarui data. Kode bangunan mungkin sudah digunakan.');
+        }
+    }
+}
+
+// AMBIL DATA UNTUK FORM
+$stmt = $pdo->prepare("SELECT * FROM buildings WHERE id = ?");
 $stmt->execute([$id]);
-$b = $stmt->fetch();
+$building = $stmt->fetch();
 
-if (!$b) { flash('error', 'Data tidak ditemukan.'); header('Location: index.php'); exit; }
+if (!$building) {
+    echo "<div class='alert alert-danger'>Data bangunan tidak ditemukan.</div>";
+    include __DIR__ . '/../../includes/footer.php';
+    exit;
+}
 
 $pageTitle = 'Edit Bangunan';
-require_once __DIR__ . '/../../includes/header.php';
-require_once __DIR__ . '/../../includes/admin-sidebar.php';
+include __DIR__ . '/../../includes/header.php';
 ?>
 
-<div class="d-flex justify-content-between align-items-center mb-3">
-  <h1 class="h4 mb-0">Edit Bangunan</h1>
-  <a href="index.php" class="btn btn-outline-secondary"><i class="fa-solid fa-arrow-left"></i> Kembali</a>
+<div class="row justify-content-center">
+    <div class="col-md-8">
+        <div class="card border-0 shadow-sm">
+            <div class="card-header bg-white py-3">
+                <h5 class="mb-0 fw-semibold">Form Edit Bangunan</h5>
+            </div>
+            <div class="card-body p-4">
+                <form method="POST">
+                    <input type="hidden" name="csrf_token" value="<?= csrfToken() ?>">
+                    
+                    <div class="row mb-3">
+                        <div class="col-md-6">
+                            <label class="form-label">Kode Bangunan <span class="text-danger">*</span></label>
+                            <input type="text" name="code" class="form-control font-monospace" value="<?= htmlspecialchars($_POST['code'] ?? $building['code']) ?>" required>
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label">Tipe Bangunan</label>
+                            <input type="text" name="building_type" class="form-control" value="<?= htmlspecialchars($_POST['building_type'] ?? $building['building_type']) ?>">
+                        </div>
+                    </div>
+                    
+                    <div class="mb-3">
+                        <label class="form-label">Nama Bangunan <span class="text-danger">*</span></label>
+                        <input type="text" name="name" class="form-control" value="<?= htmlspecialchars($_POST['name'] ?? $building['name']) ?>" required>
+                    </div>
+
+                    <div class="mb-3">
+                        <label class="form-label">Alamat Lengkap <span class="text-danger">*</span></label>
+                        <textarea name="address" class="form-control" rows="3" required><?= htmlspecialchars($_POST['address'] ?? $building['address']) ?></textarea>
+                    </div>
+
+                    <div class="mb-4">
+                        <label class="form-label">Status</label>
+                        <?php $statusVal = $_POST['status'] ?? $building['status']; ?>
+                        <select name="status" class="form-select">
+                            <option value="active" <?= $statusVal === 'active' ? 'selected' : '' ?>>Aktif</option>
+                            <option value="inactive" <?= $statusVal === 'inactive' ? 'selected' : '' ?>>Nonaktif</option>
+                        </select>
+                    </div>
+
+                    <div class="d-flex justify-content-between align-items-center border-top pt-3">
+                        <a href="index.php" class="btn btn-light border"><i class="bi bi-arrow-left"></i> Kembali</a>
+                        <button type="submit" class="btn btn-primary"><i class="bi bi-save"></i> Simpan Perubahan</button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    </div>
 </div>
 
-<?php if ($m = flash('error')): ?><div class="alert alert-danger"><?= e($m) ?></div><?php endif; ?>
-
-<form method="post" action="<?= BASE_URL ?>/actions/building-action.php?op=update">
-  <?= csrf_field() ?>
-  <input type="hidden" name="id" value="<?= $b['id'] ?>">
-  <div class="card">
-    <div class="card-body row g-3">
-      <div class="col-md-4">
-        <label class="form-label">Kode Bangunan</label>
-        <input name="code" class="form-control" required value="<?= e($b['code']) ?>">
-      </div>
-      <div class="col-md-8">
-        <label class="form-label">Nama Bangunan</label>
-        <input name="name" class="form-control" required value="<?= e($b['name']) ?>">
-      </div>
-      <div class="col-md-4">
-        <label class="form-label">Tipe</label>
-        <input name="building_type" class="form-control" value="<?= e($b['building_type']) ?>">
-      </div>
-      <div class="col-md-8">
-        <label class="form-label">Alamat</label>
-        <input name="address" class="form-control" required value="<?= e($b['address']) ?>">
-      </div>
-      <div class="col-md-4">
-        <label class="form-label">Kota</label>
-        <input name="city" class="form-control" value="<?= e($b['city'] ?? '') ?>">
-      </div>
-      <div class="col-md-4">
-        <label class="form-label">Provinsi</label>
-        <input name="province" class="form-control" value="<?= e($b['province'] ?? '') ?>">
-      </div>
-      <div class="col-md-4">
-        <label class="form-label">Status</label>
-        <select name="status" class="form-select">
-          <option value="active" <?= $b['status']==='active'?'selected':'' ?>>Aktif</option>
-          <option value="inactive" <?= $b['status']==='inactive'?'selected':'' ?>>Nonaktif</option>
-        </select>
-      </div>
-    </div>
-    <div class="card-footer d-flex gap-2">
-      <button class="btn btn-primary"><i class="fa-solid fa-save"></i> Simpan Perubahan</button>
-      <a href="index.php" class="btn btn-secondary">Batal</a>
-    </div>
-  </div>
-</form>
-
-<form method="post" action="<?= BASE_URL ?>/actions/building-action.php?op=delete" class="mt-3" onsubmit="return confirm('Nonaktifkan bangunan ini?');">
-  <?= csrf_field() ?>
-  <input type="hidden" name="id" value="<?= $b['id'] ?>">
-  <button class="btn btn-outline-danger btn-sm"><i class="fa-solid fa-ban"></i> Nonaktifkan Bangunan</button>
-</form>
-
-<?php require_once __DIR__ . '/../../includes/footer.php'; ?>
+<?php include __DIR__ . '/../../includes/footer.php'; ?>
