@@ -1,48 +1,47 @@
 <?php
-declare(strict_types=1);
-
 require_once __DIR__ . '/config/app.php';
-require_once __DIR__ . '/includes/helpers.php';
 
-if (session_status() === PHP_SESSION_NONE) session_start();
+// Tentukan folder tempat file disimpan
+$uploadDir = __DIR__ . '/public/uploads/';
 
-require_once __DIR__ . '/includes/auth.php';
-require_login();
+// Ambil nama file dari URL (contoh: serve-upload.php?file=foto123.jpg)
+$filename = basename($_GET['file'] ?? '');
 
-$file = $_GET['f'] ?? '';
-if (!is_string($file) || !preg_match('/^[a-f0-9]{32}\.(jpg|png|webp)$/', $file)) {
+if (empty($filename)) {
     http_response_code(400);
-    exit('Nama file tidak valid.');
+    die('File tidak dispesifikasikan.');
 }
 
-$path = rtrim(UPLOAD_DIR, '/\\') . DIRECTORY_SEPARATOR . $file;
-$real = realpath($path);
-$base = realpath(rtrim(UPLOAD_DIR, '/\\'));
+$filepath = $uploadDir . $filename;
 
-if ($real === false || $base === false || !str_starts_with($real, $base)) {
+// Validasi 1: File harus ada
+if (!file_exists($filepath)) {
     http_response_code(404);
-    exit('File tidak ditemukan.');
+    die('File tidak ditemukan.');
 }
 
-$finfo = finfo_open(FILEINFO_MIME_TYPE);
-$mime  = finfo_file($finfo, $real);
-finfo_close($finfo);
+// Validasi 2: Pastikan ekstensinya hanya gambar yang diizinkan
+$allowedExtensions = ['jpg', 'jpeg', 'png', 'webp', 'svg'];
+$ext = strtolower(pathinfo($filepath, PATHINFO_EXTENSION));
 
-$allowed = [
-    'image/jpeg' => 'jpg',
-    'image/png'  => 'png',
-    'image/webp' => 'webp',
+if (!in_array($ext, $allowedExtensions)) {
+    http_response_code(403);
+    die('Akses ditolak: Tipe file tidak diizinkan.');
+}
+
+// Tentukan MIME Type untuk header
+$mimeTypes = [
+    'jpg'  => 'image/jpeg',
+    'jpeg' => 'image/jpeg',
+    'png'  => 'image/png',
+    'webp' => 'image/webp',
+    'svg'  => 'image/svg+xml'
 ];
-if (!isset($allowed[$mime])) {
-    http_response_code(415);
-    exit('Tipe file tidak diizinkan.');
-}
 
-header('Content-Type: ' . $mime);
-header('Content-Length: ' . (string)filesize($real));
-header('Content-Disposition: inline; filename="' . basename($real) . '"');
-header('X-Content-Type-Options: nosniff');
-header('Cache-Control: private, max-age=86400');
+// Kirim header dan tampilkan file
+header('Content-Type: ' . ($mimeTypes[$ext] ?? 'application/octet-stream'));
+header('Content-Length: ' . filesize($filepath));
+header('Cache-Control: public, max-age=86400'); // Cache gambar di browser selama 1 hari
 
-readfile($real);
+readfile($filepath);
 exit;
