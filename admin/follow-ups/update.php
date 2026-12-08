@@ -1,124 +1,139 @@
 <?php
-declare(strict_types=1);
-require_once __DIR__ . '/../../includes/auth.php';
-require_role('admin');
 require_once __DIR__ . '/../../config/database.php';
+require_once __DIR__ . '/../../includes/auth.php';
 require_once __DIR__ . '/../../includes/csrf.php';
+require_once __DIR__ . '/../../includes/helpers.php';
 
-$findingId = (int)($_GET['finding_id'] ?? $_POST['finding_id'] ?? 0);
-if ($findingId <= 0) redirect('/admin/follow-ups/index.php');
+requireRole('admin');
 
-$stmt = $pdo->prepare(
-    "SELECT f.*, i.inspection_number, i.title AS inspection_title, b.name AS building_name
-     FROM inspection_findings f
-     JOIN inspections i ON i.id = f.inspection_id
-     JOIN buildings b   ON b.id = i.building_id
-     WHERE f.id = :id"
-);
-$stmt->execute(['id' => $findingId]);
+$id = (int) ($_GET['id'] ?? 0);
+
+// PROSES SIMPAN
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    verifyCsrf();
+    
+    $status = $_POST['status'] ?? 'open';
+    $notes = trim($_POST['notes'] ?? '');
+    $target_date = !empty($_POST['target_date']) ? $_POST['target_date'] : null;
+
+    if (empty($notes)) {
+        setFlash('danger', 'Catatan tindak lanjut wajib diisi.');
+    } else {
+        try {
+            $pdo->beginTransaction();
+
+            // 1. Insert ke riwayat follow_ups
+            $stmt = $pdo->prepare("INSERT INTO follow_ups (finding_id, created_by, status, notes, target_date) VALUES (?, ?, ?, ?, ?)");
+            $stmt->execute([$id, currentUserId(), $status, $notes, $target_date]);
+
+            // 2. Update status utama di tabel inspection_findings
+            $update = $pdo->prepare("UPDATE inspection_findings SET follow_up_status = ?, resolved_at = ? WHERE id = ?");
+            $resolvedAt = ($status === 'completed') ? date('Y-m-d H:i:s') : null;
+            $update->execute([$status, $resolvedAt, $id]);
+
+            $pdo->commit();
+            setFlash('success', 'Status tindak lanjut berhasil diperbarui.');
+            header('Location: index.php');
+            exit;
+        } catch (PDOException $e) {
+            $pdo->rollBack();
+            setFlash('danger', 'Gagal memperbarui tindak lanjut.');
+        }
+    }
+}
+
+// AMBIL DATA
+$stmt = $pdo->prepare("SELECT f.*, b.name AS building_name FROM inspection_findings f JOIN inspections i ON i.id = f.inspection_id JOIN buildings b ON b.id = i.building_id WHERE f.id = ?");
+$stmt->execute([$id]);
 $finding = $stmt->fetch();
-if (!$finding) { http_response_code(404); exit('Temuan tidak ditemukan.'); }
 
-$stmt = $pdo->prepare(
-    "SELECT fu.*, u.name AS creator_name
-     FROM follow_ups fu JOIN users u ON u.id = fu.created_by
-     WHERE fu.finding_id = :fid ORDER BY fu.created_at DESC"
-);
-$stmt->execute(['fid' => $findingId]);
-$history = $stmt->fetchAll();
+// Ambil riwayat
+$stmtHistory = $pdo->prepare("SELECT fu.*, u.name AS admin_name FROM follow_ups fu JOIN users u ON u.id = fu.created_by WHERE fu.finding_id = ? ORDER BY fu.created_at DESC");
+$stmtHistory->execute([$id]);
+$history = $stmtHistory->fetchAll();
 
-$pageTitle = 'Kelola Tindak Lanjut';
-require_once __DIR__ . '/../../includes/header.php';
-require_once __DIR__ . '/../../includes/admin-sidebar.php';
+if (!$finding) {
+    echo "<div class='alert alert-danger'>Data tidak ditemukan.</div>";
+    include __DIR__ . '/../../includes/footer.php';
+    exit;
+}
+
+$pageTitle = 'Update Tindak Lanjut';
+include __DIR__ . '/../../includes/header.php';
 ?>
-<style>
-.stat-pill { display:inline-block; padding:.15rem .55rem; border-radius:999px; font-size:.75rem; font-weight:600; }
-.pill-open { background:#fee2e2; color:#991b1b; }
-.pill-in_progress { background:#fef3c7; color:#92400e; }
-.pill-completed { background:#dcfce7; color:#166534; }
-.pill-not_actionable { background:#e5e7eb; color:#374151; }
-</style>
 
-<div class="container-fluid py-4">
-  <div class="d-flex justify-content-between mb-3">
-    <h1 class="h4 mb-0">Kelola Tindak Lanjut</h1>
-    <a href="<?= BASE_URL ?>/admin/follow-ups/index.php" class="btn btn-light">Kembali</a>
-  </div>
-
-  <?php if ($m = flash('success')): ?><div class="alert alert-success alert-dismissible-auto"><?= e($m) ?></div><?php endif; ?>
-  <?php if ($m = flash('error')): ?><div class="alert alert-danger alert-dismissible-auto"><?= e($m) ?></div><?php endif; ?>
-
-  <div class="row g-3">
-    <div class="col-lg-6">
-      <div class="card shadow-sm">
-        <div class="card-body">
-          <h6><?= e($finding['title']) ?></h6>
-          <div class="mb-2">
-            <span class="badge bg-secondary"><?= e($finding['inspection_number']) ?></span>
-            <span class="badge bg-info text-dark"><?= strtoupper($finding['priority']) ?></span>
-            <span class="stat-pill pill-<?= e($finding['follow_up_status']) ?>"><?= e(str_replace('_',' ',$finding['follow_up_status'])) ?></span>
-          </div>
-          <p class="mb-1"><strong>Bangunan:</strong> <?= e($finding['building_name']) ?></p>
-          <p class="mb-1"><strong>Lokasi:</strong> <?= e($finding['location_description']) ?></p>
-          <p class="mb-0"><strong>Deskripsi:</strong><br><?= nl2br(e($finding['description'])) ?></p>
-        </div>
-      </div>
-    </div>
-
-    <div class="col-lg-6">
-      <form method="post" action="<?= BASE_URL ?>/actions/follow-up-action.php" class="card shadow-sm p-4">
-        <?= csrf_field() ?>
-        <input type="hidden" name="finding_id" value="<?= (int)$finding['id'] ?>">
-
-        <div class="mb-3">
-          <label class="form-label">Status Baru <span class="text-danger">*</span></label>
-          <select name="status" class="form-select" required>
-            <?php foreach (['open','in_progress','completed','not_actionable'] as $st): ?>
-              <option value="<?= $st ?>" <?= $finding['follow_up_status'] === $st ? 'selected' : '' ?>>
-                <?= str_replace('_',' ',$st) ?>
-              </option>
-            <?php endforeach; ?>
-          </select>
-        </div>
-        <div class="mb-3">
-          <label class="form-label">Catatan <span class="text-danger">*</span></label>
-          <textarea name="notes" rows="4" class="form-control" required></textarea>
-        </div>
-        <div class="mb-3">
-          <label class="form-label">Target Selesai</label>
-          <input type="date" name="target_date" class="form-control">
-        </div>
-        <button class="btn btn-primary"><i class="fas fa-save"></i> Simpan</button>
-      </form>
-    </div>
-
-    <div class="col-12">
-      <div class="card shadow-sm">
-        <div class="card-body">
-          <h6 class="card-title">Riwayat Tindak Lanjut</h6>
-          <?php if (!$history): ?>
-            <p class="text-muted mb-0">Belum ada riwayat.</p>
-          <?php else: ?>
-            <div class="table-responsive">
-              <table class="table table-sm align-middle mb-0">
-                <thead><tr><th>Tanggal</th><th>Status</th><th>Catatan</th><th>Target</th><th>Oleh</th></tr></thead>
-                <tbody>
-                <?php foreach ($history as $h): ?>
-                  <tr>
-                    <td><?= e(format_tanggal($h['created_at'], 'd M Y H:i')) ?></td>
-                    <td><span class="stat-pill pill-<?= e($h['status']) ?>"><?= e(str_replace('_',' ',$h['status'])) ?></span></td>
-                    <td><?= nl2br(e($h['notes'])) ?></td>
-                    <td><?= $h['target_date'] ? e(format_tanggal($h['target_date'])) : '-' ?></td>
-                    <td><?= e($h['creator_name']) ?></td>
-                  </tr>
-                <?php endforeach; ?>
-                </tbody>
-              </table>
-            </div>
-          <?php endif; ?>
-        </div>
-      </div>
-    </div>
-  </div>
+<div class="mb-3">
+    <a href="index.php" class="btn btn-light border btn-sm"><i class="bi bi-arrow-left"></i> Kembali</a>
 </div>
-<?php require_once __DIR__ . '/../../includes/footer.php'; ?>
+
+<div class="row">
+    <!-- Form Update -->
+    <div class="col-md-6 mb-4">
+        <div class="card border-0 shadow-sm h-100">
+            <div class="card-header bg-white py-3">
+                <h5 class="mb-0 fw-semibold">Form Tindak Lanjut</h5>
+            </div>
+            <div class="card-body">
+                <div class="mb-3 p-3 bg-light rounded border">
+                    <div class="small text-muted mb-1">Temuan:</div>
+                    <div class="fw-bold"><?= htmlspecialchars($finding['title']) ?></div>
+                    <div class="small text-muted mt-2">Bangunan: <?= htmlspecialchars($finding['building_name']) ?></div>
+                </div>
+
+                <form method="POST">
+                    <input type="hidden" name="csrf_token" value="<?= csrfToken() ?>">
+                    
+                    <div class="mb-3">
+                        <label class="form-label">Status Penanganan <span class="text-danger">*</span></label>
+                        <select name="status" class="form-select" required>
+                            <option value="open" <?= $finding['follow_up_status'] === 'open' ? 'selected' : '' ?>>Open (Belum ditangani)</option>
+                            <option value="in_progress" <?= $finding['follow_up_status'] === 'in_progress' ? 'selected' : '' ?>>In Progress (Sedang ditangani)</option>
+                            <option value="completed" <?= $finding['follow_up_status'] === 'completed' ? 'selected' : '' ?>>Completed (Selesai)</option>
+                            <option value="not_actionable" <?= $finding['follow_up_status'] === 'not_actionable' ? 'selected' : '' ?>>Not Actionable (Tidak dapat ditindaklanjuti)</option>
+                        </select>
+                    </div>
+
+                    <div class="mb-3">
+                        <label class="form-label">Target Selesai (Opsional)</label>
+                        <input type="date" name="target_date" class="form-control">
+                    </div>
+
+                    <div class="mb-4">
+                        <label class="form-label">Catatan Progress <span class="text-danger">*</span></label>
+                        <textarea name="notes" class="form-control" rows="3" placeholder="Jelaskan tindakan yang sudah dilakukan..." required></textarea>
+                    </div>
+
+                    <button type="submit" class="btn btn-primary w-100"><i class="bi bi-send"></i> Simpan Tindak Lanjut</button>
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- Riwayat Timeline -->
+    <div class="col-md-6 mb-4">
+        <div class="card border-0 shadow-sm h-100">
+            <div class="card-header bg-white py-3">
+                <h6 class="mb-0 fw-semibold">Riwayat Penanganan</h6>
+            </div>
+            <div class="card-body">
+                <?php if (empty($history)): ?>
+                    <div class="text-muted text-center py-4 small">Belum ada riwayat penanganan.</div>
+                <?php else: ?>
+                    <?php foreach ($history as $h): ?>
+                        <div class="border-start border-2 border-secondary ps-3 pb-4 position-relative" style="margin-left: 10px;">
+                            <div class="position-absolute bg-secondary rounded-circle" style="width: 10px; height: 10px; left: -6px; top: 6px;"></div>
+                            <div class="d-flex justify-content-between mb-1">
+                                <span class="badge bg-light text-dark border"><?= strtoupper($h['status']) ?></span>
+                                <span class="small text-muted"><?= date('d/m/y H:i', strtotime($h['created_at'])) ?></span>
+                            </div>
+                            <div class="small fw-medium">Oleh: <?= htmlspecialchars($h['admin_name']) ?></div>
+                            <div class="small text-muted mt-1">"<?= htmlspecialchars($h['notes']) ?>"</div>
+                        </div>
+                    <?php endforeach; ?>
+                <?php endif; ?>
+            </div>
+        </div>
+    </div>
+</div>
+
+<?php include __DIR__ . '/../../includes/footer.php'; ?>

@@ -1,218 +1,166 @@
 <?php
-declare(strict_types=1);
-require_once __DIR__ . '/../../includes/auth.php';
-require_role('admin');
+require_once __DIR__ . '/../../config/app.php';
+requireRole('admin');
 
-$pageTitle = 'Jadwal Inspeksi';
-require_once __DIR__ . '/../../includes/header.php';
-require_once __DIR__ . '/../../includes/admin-sidebar.php';
+$pageTitle = 'Jadwal & Manajemen Inspeksi';
+include __DIR__ . '/../../includes/header.php';
 
-// ----- Filter -----
-$q        = trim($_GET['q'] ?? '');
-$status   = $_GET['status'] ?? '';
-$userId   = (int)($_GET['user_id'] ?? 0);
-$fromDate = $_GET['from'] ?? '';
-$toDate   = $_GET['to']   ?? '';
-$page     = max(1, (int)($_GET['page'] ?? 1));
-$perPage  = 15;
+$search = trim($_GET['search'] ?? '');
+$status_filter = $_GET['status'] ?? '';
 
-$where  = ['1=1'];
-$params = [];
-
-if ($q !== '') {
-    $where[] = '(i.inspection_number LIKE :q OR i.title LIKE :q OR b.name LIKE :q)';
-    $params['q'] = "%$q%";
-}
-$validStatuses = ['scheduled','in_progress','pending_review','revision','approved','cancelled'];
-if (in_array($status, $validStatuses, true)) {
-    $where[] = 'i.status = :status';
-    $params['status'] = $status;
-}
-if ($userId > 0) {
-    $where[] = 'i.assigned_user_id = :uid';
-    $params['uid'] = $userId;
-}
-if ($fromDate !== '') {
-    $where[] = 'i.scheduled_date >= :from';
-    $params['from'] = $fromDate;
-}
-if ($toDate !== '') {
-    $where[] = 'i.scheduled_date <= :to';
-    $params['to'] = $toDate;
-}
-$whereSql = implode(' AND ', $where);
-
-// Hitung total
-$countStmt = $pdo->prepare("SELECT COUNT(*) FROM inspections i
+// Query dengan JOIN buildings dan users (petugas)
+$query = "
+    SELECT i.*, 
+           b.name AS building_name,
+           b.code AS building_code,
+           b.building_type,
+           u.name AS inspector_name
+    FROM inspections i
     JOIN buildings b ON b.id = i.building_id
-    WHERE $whereSql");
-$countStmt->execute($params);
-$total = (int)$countStmt->fetchColumn();
-$totalPages = max(1, (int)ceil($total / $perPage));
-$page = min($page, $totalPages);
-$offset = ($page - 1) * $perPage;
+    JOIN users u ON u.id = i.assigned_user_id
+    WHERE 1=1
+";
 
-// Ambil data
-$sql = "SELECT i.*, b.name AS building_name, b.code AS building_code,
-               u.name AS assignee_name, c.name AS creator_name,
-               (SELECT COUNT(*) FROM inspection_findings f WHERE f.inspection_id = i.id) AS finding_count
-        FROM inspections i
-        JOIN buildings b ON b.id = i.building_id
-        JOIN users u ON u.id = i.assigned_user_id
-        JOIN users c ON c.id = i.created_by
-        WHERE $whereSql
-        ORDER BY i.scheduled_date DESC, i.id DESC
-        LIMIT $perPage OFFSET $offset";
-$stmt = $pdo->prepare($sql);
+$params = [];
+if ($search !== '') {
+    $query .= " AND (i.inspection_number LIKE :search OR b.name LIKE :search OR u.name LIKE :search)";
+    $params['search'] = "%$search%";
+}
+if ($status_filter !== '') {
+    $query .= " AND i.status = :status";
+    $params['status'] = $status_filter;
+}
+
+$query .= " ORDER BY i.scheduled_date DESC";
+
+$stmt = $pdo->prepare($query);
 $stmt->execute($params);
 $inspections = $stmt->fetchAll();
-
-// Data dropdown filter
-$users = $pdo->query("SELECT id, name FROM users WHERE role='user' AND is_active=1 ORDER BY name")->fetchAll();
-
-// Badge warna per status
-$statusBadge = [
-    'scheduled'      => 'secondary',
-    'in_progress'    => 'info',
-    'pending_review' => 'warning',
-    'revision'       => 'danger',
-    'approved'       => 'success',
-    'cancelled'      => 'dark',
-];
-$statusLabel = [
-    'scheduled'      => 'Dijadwalkan',
-    'in_progress'    => 'Dikerjakan',
-    'pending_review' => 'Menunggu Review',
-    'revision'       => 'Revisi',
-    'approved'       => 'Disetujui',
-    'cancelled'      => 'Dibatalkan',
-];
 ?>
 
-<main class="app-content">
-  <div class="d-flex justify-content-between align-items-center mb-3">
+<div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4">
     <div>
-      <h1 class="h3 mb-0">Jadwal Inspeksi</h1>
-      <p class="text-muted mb-0">Total <?= number_format($total) ?> inspeksi</p>
+        <h4 class="fw-bold mb-1">Manajemen Jadwal Inspeksi</h4>
+        <p class="text-muted small mb-0">Kelola penugasan inspektor, pantau proses pemeriksaan, dan setujui laporan kelaikan.</p>
     </div>
-    <a href="<?= BASE_URL ?>/admin/inspections/create.php" class="btn btn-primary">
-      <i class="fa-solid fa-plus me-1"></i> Buat Jadwal
+    <a href="create.php" class="btn btn-primary px-4 py-2 shadow-sm">
+        <i class="bi bi-calendar-plus me-2"></i> Buat Jadwal Baru
     </a>
-  </div>
+</div>
 
-  <?php if ($msg = flash('success')): ?>
-    <div class="alert alert-success alert-dismissible-auto"><?= e($msg) ?></div>
-  <?php endif; ?>
-  <?php if ($msg = flash('error')): ?>
-    <div class="alert alert-danger alert-dismissible-auto"><?= e($msg) ?></div>
-  <?php endif; ?>
-
-  <div class="card mb-3">
-    <div class="card-body">
-      <form method="get" class="row g-2">
-        <div class="col-md-3">
-          <input name="q" value="<?= e($q) ?>" class="form-control" placeholder="Cari nomor / judul / bangunan">
-        </div>
-        <div class="col-md-2">
-          <select name="status" class="form-select">
-            <option value="">Semua Status</option>
-            <?php foreach ($statusLabel as $k => $v): ?>
-              <option value="<?= $k ?>" <?= $status === $k ? 'selected' : '' ?>><?= $v ?></option>
-            <?php endforeach; ?>
-          </select>
-        </div>
-        <div class="col-md-3">
-          <select name="user_id" class="form-select">
-            <option value="">Semua Petugas</option>
-            <?php foreach ($users as $u): ?>
-              <option value="<?= (int)$u['id'] ?>" <?= $userId === (int)$u['id'] ? 'selected' : '' ?>>
-                <?= e($u['name']) ?>
-              </option>
-            <?php endforeach; ?>
-          </select>
-        </div>
-        <div class="col-md-2">
-          <input type="date" name="from" value="<?= e($fromDate) ?>" class="form-control">
-        </div>
-        <div class="col-md-2">
-          <input type="date" name="to" value="<?= e($toDate) ?>" class="form-control">
-        </div>
-        <div class="col-12 d-flex gap-2">
-          <button class="btn btn-outline-primary">Filter</button>
-          <a href="<?= BASE_URL ?>/admin/inspections/index.php" class="btn btn-outline-secondary">Reset</a>
-        </div>
-      </form>
-    </div>
-  </div>
-
-  <div class="card">
-    <div class="table-responsive">
-      <table class="table table-hover align-middle mb-0">
-        <thead class="table-light">
-          <tr>
-            <th>Nomor</th>
-            <th>Bangunan</th>
-            <th>Judul</th>
-            <th>Petugas</th>
-            <th>Tanggal</th>
-            <th>Status</th>
-            <th>Temuan</th>
-            <th class="text-end">Aksi</th>
-          </tr>
-        </thead>
-        <tbody>
-          <?php if (!$inspections): ?>
-            <tr><td colspan="8" class="text-center text-muted py-4">Belum ada jadwal inspeksi.</td></tr>
-          <?php else: foreach ($inspections as $i): ?>
-            <tr>
-              <td><code><?= e($i['inspection_number']) ?></code></td>
-              <td>
-                <div class="fw-semibold"><?= e($i['building_name']) ?></div>
-                <small class="text-muted"><?= e($i['building_code']) ?></small>
-              </td>
-              <td><?= e($i['title']) ?></td>
-              <td><?= e($i['assignee_name']) ?></td>
-              <td><?= format_tanggal($i['scheduled_date']) ?></td>
-              <td>
-                <span class="badge bg-<?= $statusBadge[$i['status']] ?? 'secondary' ?>">
-                  <?= $statusLabel[$i['status']] ?? e($i['status']) ?>
-                </span>
-              </td>
-              <td>
-                <?php if ($i['finding_count'] > 0): ?>
-                  <span class="badge bg-danger"><?= (int)$i['finding_count'] ?></span>
-                <?php else: ?>
-                  <span class="text-muted">—</span>
+<div class="card border-0 shadow-sm" style="border-radius: 12px; overflow: hidden;">
+    <div class="card-header bg-white py-3 border-bottom">
+        <form method="GET" class="row g-2 align-items-center">
+            <div class="col-md-5">
+                <div class="input-group">
+                    <span class="input-group-text bg-light border-end-0"><i class="bi bi-search text-muted"></i></span>
+                    <input type="text" name="search" class="form-control border-start-0 bg-light" placeholder="Cari nomor inspeksi, bangunan, petugas..." value="<?= htmlspecialchars((string)$search) ?>">
+                </div>
+            </div>
+            <div class="col-md-4">
+                <select name="status" class="form-select bg-light">
+                    <option value="">Semua Status Inspeksi</option>
+                    <option value="scheduled" <?= $status_filter == 'scheduled' ? 'selected' : '' ?>>Dijadwalkan (Scheduled)</option>
+                    <option value="in_progress" <?= $status_filter == 'in_progress' ? 'selected' : '' ?>>Sedang Berjalan (In Progress)</option>
+                    <option value="pending_review" <?= $status_filter == 'pending_review' ? 'selected' : '' ?>>Menunggu Review (Pending Review)</option>
+                    <option value="revision" <?= $status_filter == 'revision' ? 'selected' : '' ?>>Perlu Revisi (Revision)</option>
+                    <option value="approved" <?= $status_filter == 'approved' ? 'selected' : '' ?>>Disetujui (Approved)</option>
+                </select>
+            </div>
+            <div class="col-md-3 d-flex gap-2">
+                <button type="submit" class="btn btn-dark w-100"><i class="bi bi-funnel me-1"></i> Terapkan</button>
+                <?php if($search || $status_filter): ?>
+                    <a href="index.php" class="btn btn-outline-danger" title="Reset Filter"><i class="bi bi-x-lg"></i></a>
                 <?php endif; ?>
-              </td>
-              <td class="text-end">
-                <a href="<?= BASE_URL ?>/admin/inspections/show.php?id=<?= (int)$i['id'] ?>"
-                   class="btn btn-sm btn-outline-primary">Detail</a>
-              </td>
-            </tr>
-          <?php endforeach; endif; ?>
-        </tbody>
-      </table>
+            </div>
+        </form>
     </div>
 
-    <?php if ($totalPages > 1): ?>
-      <div class="card-body border-top">
-        <nav>
-          <ul class="pagination justify-content-center mb-0">
-            <?php
-              $qs = $_GET;
-              for ($p = 1; $p <= $totalPages; $p++):
-                $qs['page'] = $p;
-            ?>
-              <li class="page-item <?= $p === $page ? 'active' : '' ?>">
-                <a class="page-link" href="?<?= e(http_build_query($qs)) ?>"><?= $p ?></a>
-              </li>
-            <?php endfor; ?>
-          </ul>
-        </nav>
-      </div>
-    <?php endif; ?>
-  </div>
-</main>
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="table-light">
+                    <tr>
+                        <th class="ps-4 text-uppercase small text-muted fw-bold">No. Inspeksi</th>
+                        <th class="text-uppercase small text-muted fw-bold">Bangunan</th>
+                        <th class="text-uppercase small text-muted fw-bold">Petugas Inspektur</th>
+                        <th class="text-uppercase small text-muted fw-bold">Tanggal</th>
+                        <th class="text-uppercase small text-muted fw-bold">Status</th>
+                        <th class="text-end pe-4 text-uppercase small text-muted fw-bold">Aksi</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php if (empty($inspections)): ?>
+                        <tr>
+                            <td colspan="6" class="text-center py-5">
+                                <div class="text-muted">
+                                    <i class="bi bi-inbox fs-1 d-block mb-3 text-secondary opacity-50"></i>
+                                    <h6 class="fw-semibold">Tidak ada jadwal inspeksi yang cocok</h6>
+                                    <p class="small text-muted mb-0">Coba ubah kata kunci pencarian atau buat jadwal baru.</p>
+                                </div>
+                            </td>
+                        </tr>
+                    <?php else: ?>
+                        <?php foreach ($inspections as $ins): ?>
+                        <tr>
+                            <td class="ps-4">
+                                <span class="font-monospace fw-bold text-primary bg-primary bg-opacity-10 px-2 py-1 rounded small">
+                                    <?= htmlspecialchars((string)($ins['inspection_number'] ?? '-')) ?>
+                                </span>
+                                <div class="text-muted small mt-1"><?= htmlspecialchars((string)($ins['title'] ?: 'Inspeksi Rutin')) ?></div>
+                            </td>
+                            <td>
+                                <div class="fw-bold text-dark">
+                                    <?= htmlspecialchars((string)($ins['building_name'] ?? '-')) ?>
+                                </div>
+                                <small class="text-muted"><i class="bi bi-building me-1"></i><?= htmlspecialchars((string)($ins['building_type'] ?? 'Umum')) ?></small>
+                            </td>
+                            <td>
+                                <div class="fw-medium text-dark"><i class="bi bi-person-badge text-primary me-1"></i><?= htmlspecialchars((string)($ins['inspector_name'] ?? '-')) ?></div>
+                            </td>
+                            <td>
+                                <div class="small fw-semibold">
+                                    <?= date('d M Y', strtotime($ins['scheduled_date'] ?? 'now')) ?>
+                                </div>
+                            </td>
+                            <td>
+                                <?php 
+                                    $status_val = $ins['status'] ?? 'scheduled';
+                                    $badgeClass = 'secondary';
+                                    $icon = 'circle';
+                                    $label = strtoupper(str_replace('_', ' ', (string)$status_val));
+                                    if($status_val == 'pending_review') { $badgeClass = 'warning text-dark'; $icon = 'hourglass-split'; $label = 'MENUNGGU REVIEW'; }
+                                    elseif($status_val == 'approved') { $badgeClass = 'success'; $icon = 'check-circle'; $label = 'DISETUJUI'; }
+                                    elseif($status_val == 'revision') { $badgeClass = 'danger'; $icon = 'exclamation-circle'; $label = 'PERLU REVISI'; }
+                                    elseif($status_val == 'in_progress') { $badgeClass = 'info text-dark'; $icon = 'arrow-repeat'; $label = 'SEDANG BERJALAN'; }
+                                    elseif($status_val == 'scheduled') { $badgeClass = 'primary'; $icon = 'calendar-event'; $label = 'TERJADWAL'; }
+                                ?>
+                                <span class="badge bg-<?= $badgeClass ?> px-2 py-1">
+                                    <i class="bi bi-<?= $icon ?> me-1"></i> <?= $label ?>
+                                </span>
+                            </td>
+                            <td class="text-end pe-4">
+                                <?php if ($ins['status'] === 'pending_review'): ?>
+                                    <a href="review.php?id=<?= (int)$ins['id'] ?>" class="btn btn-sm btn-warning text-dark fw-bold shadow-sm">
+                                        <i class="bi bi-pencil-square me-1"></i> Review
+                                    </a>
+                                <?php endif; ?>
+                                <a href="show.php?id=<?= (int)$ins['id'] ?>" class="btn btn-sm btn-light border fw-medium shadow-sm">
+                                    <i class="bi bi-eye me-1"></i> Detail
+                                </a>
+                                <?php if ($ins['status'] === 'approved'): ?>
+                                    <a href="<?= BASE_URL ?>admin/reports/print.php?id=<?= (int)$ins['id'] ?>" target="_blank" class="btn btn-sm btn-outline-dark shadow-sm" title="Cetak Laporan">
+                                        <i class="bi bi-printer"></i>
+                                    </a>
+                                <?php endif; ?>
+                            </td>
+                        </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
 
-<?php require_once __DIR__ . '/../../includes/footer.php'; ?>
+<?php include __DIR__ . '/../../includes/footer.php'; ?>

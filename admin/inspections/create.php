@@ -1,241 +1,129 @@
 <?php
-declare(strict_types=1);
-require_once __DIR__ . '/../../includes/auth.php';
-require_role('admin');
+require_once __DIR__ . '/../../config/app.php';
+requireRole('admin');
 
-$errors = [];
+// Ambil data bangunan dan user untuk dropdown
+$buildings = $pdo->query("SELECT id, name, code FROM buildings WHERE status = 'active' ORDER BY name ASC")->fetchAll();
+$users = $pdo->query("SELECT id, name FROM users WHERE role = 'user' AND is_active = 1 ORDER BY name ASC")->fetchAll();
 
-// Ambil data dropdown
-$buildings = $pdo->query("SELECT id, code, name FROM buildings WHERE status='active' ORDER BY name")->fetchAll();
-$users     = $pdo->query("SELECT id, name, username FROM users WHERE role='user' AND is_active=1 ORDER BY name")->fetchAll();
+$selectedBuildingId = (int)($_POST['building_id'] ?? $_GET['building_id'] ?? 0);
 
-// ----- Proses submit -----
+// PROSES SIMPAN JADWAL
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    verify_csrf();
+    verifyCsrf();
+    
+    $building_id = (int) ($_POST['building_id'] ?? 0);
+    $assigned_user_id = (int) ($_POST['assigned_user_id'] ?? 0);
+    $scheduled_date = $_POST['scheduled_date'] ?? '';
+    $title = trim($_POST['title'] ?? '');
+    
+    // Generate Nomor Inspeksi
+    $inspection_number = 'INS-' . date('Ymd') . '-' . strtoupper(bin2hex(random_bytes(2)));
 
-    $buildingId  = (int)($_POST['building_id'] ?? 0);
-    $assignedUid = (int)($_POST['assigned_user_id'] ?? 0);
-    $title       = trim($_POST['title'] ?? '');
-    $type        = trim($_POST['inspection_type'] ?? '');
-    $schedDate   = $_POST['scheduled_date'] ?? '';
-    $generalNote = trim($_POST['general_notes'] ?? '');
-
-    // Validasi
-    if ($buildingId <= 0) {
-        $errors[] = 'Bangunan wajib dipilih.';
+    if ($building_id === 0 || $assigned_user_id === 0 || empty($scheduled_date)) {
+        setFlash('danger', 'Bangunan, Petugas, dan Tanggal wajib diisi.');
     } else {
-        $cek = $pdo->prepare("SELECT id FROM buildings WHERE id = ? AND status = 'active'");
-        $cek->execute([$buildingId]);
-        if (!$cek->fetch()) $errors[] = 'Bangunan tidak valid atau tidak aktif.';
-    }
-
-    if ($assignedUid <= 0) {
-        $errors[] = 'Petugas wajib dipilih.';
-    } else {
-        $cek = $pdo->prepare("SELECT id FROM users WHERE id = ? AND role = 'user' AND is_active = 1");
-        $cek->execute([$assignedUid]);
-        if (!$cek->fetch()) $errors[] = 'Petugas tidak valid atau tidak aktif.';
-    }
-
-    if ($title === '' || mb_strlen($title) > 180) {
-        $errors[] = 'Judul wajib diisi (maks 180 karakter).';
-    }
-
-    $d = DateTime::createFromFormat('Y-m-d', $schedDate);
-    if (!$d || $d->format('Y-m-d') !== $schedDate) {
-        $errors[] = 'Tanggal inspeksi tidak valid.';
-    }
-
-    // Pastikan ada checklist aktif
-    $activeChecklistCount = (int)$pdo->query(
-        "SELECT COUNT(*) FROM checklist_items WHERE is_active = 1"
-    )->fetchColumn();
-    if ($activeChecklistCount === 0) {
-        $errors[] = 'Belum ada checklist aktif. Hubungi admin untuk menambahkan checklist terlebih dahulu.';
-    }
-
-    if (!$errors) {
         try {
             $pdo->beginTransaction();
 
-            // Generate nomor inspeksi: INS/YYYYMM/NNN (reset per bulan)
-            $prefix = 'INS/' . date('Ym') . '/';
-            $stmt = $pdo->prepare(
-                "SELECT inspection_number FROM inspections
-                 WHERE inspection_number LIKE :p
-                 ORDER BY inspection_number DESC LIMIT 1 FOR UPDATE"
-            );
-            $stmt->execute(['p' => $prefix . '%']);
-            $lastNum = $stmt->fetchColumn();
-            $nextSeq = 1;
-            if ($lastNum) {
-                $nextSeq = (int)substr($lastNum, -3) + 1;
+            // 1. Buat record inspeksi
+            $stmt = $pdo->prepare("INSERT INTO inspections (inspection_number, building_id, assigned_user_id, created_by, title, scheduled_date, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'scheduled', NOW())");
+            $stmt->execute([$inspection_number, $building_id, $assigned_user_id, $_SESSION['user_id'], $title, $scheduled_date]);
+            
+            $inspection_id = $pdo->lastInsertId();
+
+            // 2. Salin (Snapshot) checklist items ke inspection_details
+            $stmtItems = $pdo->query("SELECT id FROM checklist_items WHERE is_active = 1");
+            $items = $stmtItems->fetchAll();
+
+            $stmtDetail = $pdo->prepare("INSERT INTO inspection_details (inspection_id, checklist_item_id, condition_status, created_at) VALUES (?, ?, 'not_checked', NOW())");
+            foreach ($items as $item) {
+                $stmtDetail->execute([$inspection_id, $item['id']]);
             }
-            $inspectionNumber = $prefix . str_pad((string)$nextSeq, 3, '0', STR_PAD_LEFT);
 
-            // Insert inspeksi
-            $ins = $pdo->prepare(
-                "INSERT INTO inspections
-                 (inspection_number, building_id, assigned_user_id, created_by,
-                  title, inspection_type, scheduled_date, status, general_notes)
-                 VALUES (:num, :b, :u, :c, :t, :ty, :sd, 'scheduled', :gn)"
-            );
-            $ins->execute([
-                'num' => $inspectionNumber,
-                'b'   => $buildingId,
-                'u'   => $assignedUid,
-                'c'   => (int)$_SESSION['user_id'],
-                't'   => $title,
-                'ty'  => $type !== '' ? $type : null,
-                'sd'  => $schedDate,
-                'gn'  => $generalNote !== '' ? $generalNote : null,
-            ]);
-            $inspectionId = (int)$pdo->lastInsertId();
-
-            // Snapshot: insert semua checklist aktif ke inspection_details
-            // TODO(snapshot): kolom item_name_snapshot belum ada di skema.
-            //   Jika ditambahkan, isi dengan item_name dari master.
-            $insertDetail = $pdo->prepare(
-                "INSERT INTO inspection_details (inspection_id, checklist_item_id, condition_status)
-                 SELECT :iid, id, 'not_checked'
-                 FROM checklist_items
-                 WHERE is_active = 1
-                 ORDER BY category_id, sort_order"
-            );
-            $insertDetail->execute(['iid' => $inspectionId]);
-
-            // Log aktivitas
-            $pdo->prepare(
-                "INSERT INTO activity_logs (user_id, action, entity_type, entity_id, description, ip_address)
-                 VALUES (?, 'inspection_create', 'inspection', ?, ?, ?)"
-            )->execute([
-                (int)$_SESSION['user_id'],
-                $inspectionId,
-                "Membuat inspeksi $inspectionNumber",
-                $_SERVER['REMOTE_ADDR'] ?? null,
-            ]);
+            // 3. Catat log
+            $stmtLog = $pdo->prepare("INSERT INTO activity_logs (user_id, action, entity_type, entity_id, description, ip_address, created_at) VALUES (?, 'CREATE', 'inspections', ?, ?, ?, NOW())");
+            $stmtLog->execute([$_SESSION['user_id'], $inspection_id, "Admin " . currentUserName() . " membuat jadwal inspeksi $inspection_number", $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1']);
 
             $pdo->commit();
-            flash('success', "Jadwal $inspectionNumber berhasil dibuat untuk {$assignedUid} tugas.");
-            redirect('/admin/inspections/show.php?id=' . $inspectionId);
-        } catch (Throwable $ex) {
+            setFlash('success', 'Jadwal inspeksi berhasil dibuat beserta seluruh checklist otomatis.');
+            header('Location: index.php');
+            exit;
+
+        } catch (PDOException $e) {
             $pdo->rollBack();
-            error_log($ex->getMessage());
-            $errors[] = 'Gagal menyimpan jadwal. Silakan coba lagi.';
+            setFlash('danger', 'Gagal membuat jadwal: ' . $e->getMessage());
         }
     }
 }
 
-$pageTitle = 'Buat Jadwal Inspeksi';
-require_once __DIR__ . '/../../includes/header.php';
-require_once __DIR__ . '/../../includes/admin-sidebar.php';
+$pageTitle = 'Buat Jadwal Inspeksi Baru';
+include __DIR__ . '/../../includes/header.php';
 ?>
 
-<main class="app-content">
-  <div class="mb-3">
-    <a href="<?= BASE_URL ?>/admin/inspections/index.php" class="text-decoration-none">
-      <i class="fa-solid fa-arrow-left me-1"></i> Kembali ke daftar
-    </a>
-    <h1 class="h3 mt-2 mb-0">Buat Jadwal Inspeksi</h1>
-  </div>
-
-  <?php if ($errors): ?>
-    <div class="alert alert-danger">
-      <ul class="mb-0"><?php foreach ($errors as $err): ?><li><?= e($err) ?></li><?php endforeach; ?></ul>
-    </div>
-  <?php endif; ?>
-
-  <form method="post" class="row g-3">
-    <?= csrf_field() ?>
+<div class="row justify-content-center">
     <div class="col-lg-8">
-      <div class="card">
-        <div class="card-body">
-          <h2 class="h6 text-muted mb-3">Informasi Inspeksi</h2>
-
-          <div class="mb-3">
-            <label class="form-label">Bangunan <span class="text-danger">*</span></label>
-            <select name="building_id" class="form-select" required>
-              <option value="">— Pilih Bangunan —</option>
-              <?php foreach ($buildings as $b): ?>
-                <option value="<?= (int)$b['id'] ?>"
-                  <?= (int)($_POST['building_id'] ?? 0) === (int)$b['id'] ? 'selected' : '' ?>>
-                  [<?= e($b['code']) ?>] <?= e($b['name']) ?>
-                </option>
-              <?php endforeach; ?>
-            </select>
-            <?php if (!$buildings): ?>
-              <small class="text-danger">Belum ada bangunan aktif. <a href="<?= BASE_URL ?>/admin/buildings/create.php">Tambah bangunan dulu</a>.</small>
-            <?php endif; ?>
-          </div>
-
-          <div class="mb-3">
-            <label class="form-label">Judul Inspeksi <span class="text-danger">*</span></label>
-            <input name="title" value="<?= e($_POST['title'] ?? '') ?>"
-                   class="form-control" maxlength="180" required
-                   placeholder="Contoh: Inspeksi Rutin Q4 2026">
-          </div>
-
-          <div class="row g-3 mb-3">
-            <div class="col-md-6">
-              <label class="form-label">Jenis Inspeksi</label>
-              <input name="inspection_type" value="<?= e($_POST['inspection_type'] ?? '') ?>"
-                     class="form-control" maxlength="100"
-                     placeholder="Contoh: Rutin / Berkala / Darurat">
+        <div class="card border-0 shadow-sm">
+            <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+                <h5 class="mb-0 fw-semibold text-dark"><i class="bi bi-calendar-plus text-primary me-2"></i>Form Penjadwalan Inspeksi Baru</h5>
+                <a href="index.php" class="btn btn-light border btn-sm"><i class="bi bi-arrow-left me-1"></i> Kembali</a>
             </div>
-            <div class="col-md-6">
-              <label class="form-label">Tanggal Inspeksi <span class="text-danger">*</span></label>
-              <input type="date" name="scheduled_date" required
-                     value="<?= e($_POST['scheduled_date'] ?? date('Y-m-d')) ?>"
-                     class="form-control">
+            <div class="card-body p-4">
+                <form method="POST">
+                    <input type="hidden" name="csrf_token" value="<?= csrfToken() ?>">
+                    
+                    <div class="mb-3">
+                        <label class="form-label fw-semibold">Pilih Bangunan Terdaftar <span class="text-danger">*</span></label>
+                        <select name="building_id" class="form-select" required>
+                            <option value="">-- Pilih Bangunan --</option>
+                            <?php foreach ($buildings as $b): ?>
+                                <option value="<?= $b['id'] ?>" <?= $selectedBuildingId === (int)$b['id'] ? 'selected' : '' ?>>
+                                    [<?= htmlspecialchars($b['code']) ?>] <?= htmlspecialchars($b['name']) ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+
+                    <div class="mb-3">
+                        <label class="form-label fw-semibold">Tugaskan Petugas Inspektur <span class="text-danger">*</span></label>
+                        <select name="assigned_user_id" class="form-select" required>
+                            <option value="">-- Pilih Petugas Inspektur --</option>
+                            <?php foreach ($users as $u): ?>
+                                <option value="<?= $u['id'] ?>" <?= (($_POST['assigned_user_id'] ?? '') == $u['id']) ? 'selected' : '' ?>>
+                                    <?= htmlspecialchars($u['name']) ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+
+                    <div class="row mb-3 g-3">
+                        <div class="col-md-6">
+                            <label class="form-label fw-semibold">Tanggal Rencana Inspeksi <span class="text-danger">*</span></label>
+                            <input type="date" name="scheduled_date" class="form-control" value="<?= htmlspecialchars($_POST['scheduled_date'] ?? date('Y-m-d')) ?>" required>
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label fw-semibold">Judul / Keterangan Penugasan</label>
+                            <input type="text" name="title" class="form-control" placeholder="Cth: Inspeksi Rutin Triwulan III" value="<?= htmlspecialchars($_POST['title'] ?? '') ?>">
+                        </div>
+                    </div>
+
+                    <div class="alert alert-info py-3 mt-4 small border-0 shadow-sm d-flex align-items-center gap-2">
+                        <i class="bi bi-info-circle-fill text-primary fs-4 flex-shrink-0"></i>
+                        <div>
+                            <strong>Otomasi Sistem:</strong> Sistem akan otomatis menyalin seluruh Item Checklist aktif ke dalam lembar kerja inspeksi ini saat jadwal disimpan.
+                        </div>
+                    </div>
+
+                    <div class="d-flex justify-content-between align-items-center pt-3 border-top mt-4">
+                        <a href="index.php" class="btn btn-outline-secondary">Batal</a>
+                        <button type="submit" class="btn btn-primary px-4 py-2 fw-bold shadow-sm">
+                            <i class="bi bi-calendar-check me-1"></i> Simpan & Jadwalkan
+                        </button>
+                    </div>
+                </form>
             </div>
-          </div>
-
-          <div class="mb-3">
-            <label class="form-label">Petugas <span class="text-danger">*</span></label>
-            <select name="assigned_user_id" class="form-select" required>
-              <option value="">— Pilih Petugas —</option>
-              <?php foreach ($users as $u): ?>
-                <option value="<?= (int)$u['id'] ?>"
-                  <?= (int)($_POST['assigned_user_id'] ?? 0) === (int)$u['id'] ? 'selected' : '' ?>>
-                  <?= e($u['name']) ?> (<?= e($u['username']) ?>)
-                </option>
-              <?php endforeach; ?>
-            </select>
-            <?php if (!$users): ?>
-              <small class="text-danger">Belum ada user aktif. <a href="<?= BASE_URL ?>/admin/users/create.php">Tambah user dulu</a>.</small>
-            <?php endif; ?>
-          </div>
-
-          <div class="mb-3">
-            <label class="form-label">Catatan Umum</label>
-            <textarea name="general_notes" rows="3" class="form-control"
-                      placeholder="Instruksi tambahan untuk petugas"><?= e($_POST['general_notes'] ?? '') ?></textarea>
-          </div>
         </div>
-      </div>
     </div>
+</div>
 
-    <div class="col-lg-4">
-      <div class="card bg-light">
-        <div class="card-body">
-          <h2 class="h6 mb-3"><i class="fa-solid fa-circle-info text-primary me-1"></i> Yang akan terjadi</h2>
-          <ol class="small mb-0 ps-3">
-            <li>Nomor inspeksi dibuat otomatis (format <code>INS/YYYYMM/NNN</code>).</li>
-            <li>Semua checklist aktif (<strong><?= (int)$activeChecklistCount ?></strong> item) disalin sebagai titik pemeriksaan.</li>
-            <li>Jadwal berstatus <span class="badge bg-secondary">Dijadwalkan</span>.</li>
-            <li>Petugas akan melihat tugas ini di dashboard-nya.</li>
-          </ol>
-        </div>
-      </div>
-
-      <div class="d-grid gap-2 mt-3">
-        <button class="btn btn-primary" <?= (!$buildings || !$users || $activeChecklistCount === 0) ? 'disabled' : '' ?>>
-          <i class="fa-solid fa-save me-1"></i> Simpan Jadwal
-        </button>
-        <a href="<?= BASE_URL ?>/admin/inspections/index.php" class="btn btn-outline-secondary">Batal</a>
-      </div>
-    </div>
-  </form>
-</main>
-
-<?php require_once __DIR__ . '/../../includes/footer.php'; ?>
+<?php include __DIR__ . '/../../includes/footer.php'; ?>

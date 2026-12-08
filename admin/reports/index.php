@@ -1,151 +1,160 @@
 <?php
-declare(strict_types=1);
-require_once __DIR__ . '/../../includes/auth.php';
-require_role('admin');
 require_once __DIR__ . '/../../config/database.php';
+require_once __DIR__ . '/../../includes/auth.php';
+require_once __DIR__ . '/../../includes/helpers.php';
 
-$fromDate    = $_GET['from'] ?? '';
-$toDate      = $_GET['to'] ?? '';
-$buildingId  = (int)($_GET['building_id'] ?? 0);
-$status      = $_GET['status'] ?? '';
-$priority    = $_GET['priority'] ?? '';
-$allowedStatus   = ['scheduled','in_progress','pending_review','revision','approved','cancelled'];
-$allowedPriority = ['low','medium','high','critical'];
-if ($status !== '' && !in_array($status, $allowedStatus, true)) $status = '';
-if ($priority !== '' && !in_array($priority, $allowedPriority, true)) $priority = '';
-if ($fromDate !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $fromDate)) $fromDate = '';
-if ($toDate   !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $toDate))   $toDate = '';
+requireRole('admin');
 
-$sql = "SELECT i.id, i.inspection_number, i.title, i.scheduled_date, i.status,
-               i.approved_at, b.name AS building_name, b.code AS building_code,
-               u.name AS assignee_name,
-               (SELECT COUNT(*) FROM inspection_findings f WHERE f.inspection_id = i.id) AS findings_count,
-               (SELECT COUNT(*) FROM inspection_findings f
-                 WHERE f.inspection_id = i.id AND f.priority IN ('high','critical')
-                   AND f.follow_up_status IN ('open','in_progress')) AS priority_findings
-        FROM inspections i
-        JOIN buildings b ON b.id = i.building_id
-        JOIN users u     ON u.id = i.assigned_user_id
-        WHERE 1=1";
+$pageTitle = 'Laporan Resmi Inspeksi Bangunan';
+include __DIR__ . '/../../includes/header.php';
+
+// Menangkap filter tanggal dan pencarian
+$search = trim($_GET['search'] ?? '');
+$start_date = $_GET['start_date'] ?? '';
+$end_date = $_GET['end_date'] ?? '';
+
+$query = "
+    SELECT i.*, b.name AS building_name, b.code AS building_code, b.building_type, u.name AS user_name,
+           (SELECT COUNT(*) FROM inspection_findings WHERE inspection_id = i.id) as findings_count
+    FROM inspections i
+    JOIN buildings b ON b.id = i.building_id
+    JOIN users u ON u.id = i.assigned_user_id
+    WHERE i.status = 'approved'
+";
 $params = [];
-if ($fromDate)   { $sql .= " AND i.scheduled_date >= :from"; $params['from'] = $fromDate; }
-if ($toDate)     { $sql .= " AND i.scheduled_date <= :to";   $params['to']   = $toDate; }
-if ($buildingId) { $sql .= " AND i.building_id = :bid";      $params['bid']  = $buildingId; }
-if ($status)     { $sql .= " AND i.status = :st";            $params['st']   = $status; }
-if ($priority) {
-    $sql .= " AND EXISTS (SELECT 1 FROM inspection_findings f
-                          WHERE f.inspection_id = i.id AND f.priority = :pr)";
-    $params['pr'] = $priority;
-}
-$sql .= " ORDER BY i.scheduled_date DESC";
 
-$stmt = $pdo->prepare($sql);
+if ($search !== '') {
+    $query .= " AND (i.inspection_number LIKE :search OR b.name LIKE :search OR u.name LIKE :search)";
+    $params['search'] = "%$search%";
+}
+
+if ($start_date !== '' && $end_date !== '') {
+    $query .= " AND DATE(i.approved_at) BETWEEN :start AND :end";
+    $params['start'] = $start_date;
+    $params['end'] = $end_date;
+}
+
+$query .= " ORDER BY i.approved_at DESC";
+
+$stmt = $pdo->prepare($query);
 $stmt->execute($params);
-$rows = $stmt->fetchAll();
+$reports = $stmt->fetchAll();
 
-$buildings = $pdo->query("SELECT id, code, name FROM buildings WHERE status='active' ORDER BY name")->fetchAll();
-
-// Ekspor CSV jika diminta
-if (($_GET['export'] ?? '') === 'csv') {
-    header('Content-Type: text/csv; charset=UTF-8');
-    header('Content-Disposition: attachment; filename="laporan-inspeksi-' . date('Ymd-His') . '.csv"');
-    $out = fopen('php://output', 'w');
-    fwrite($out, "\xEF\xBB\xBF"); // BOM agar Excel baca UTF-8
-    fputcsv($out, ['No Inspeksi','Bangunan','Kode','Petugas','Judul','Tanggal','Status','Total Temuan','Temuan Prioritas Tinggi','Disetujui']);
-    foreach ($rows as $r) {
-        fputcsv($out, [
-            $r['inspection_number'], $r['building_name'], $r['building_code'],
-            $r['assignee_name'], $r['title'], $r['scheduled_date'], $r['status'],
-            $r['findings_count'], $r['priority_findings'],
-            $r['approved_at'] ? format_tanggal($r['approved_at'], 'Y-m-d H:i') : '',
-        ]);
-    }
-    fclose($out);
-    exit;
-}
-
-$pageTitle = 'Laporan Inspeksi';
-require_once __DIR__ . '/../../includes/header.php';
-require_once __DIR__ . '/../../includes/admin-sidebar.php';
+// Total statistik
+$totalApproved = count($reports);
 ?>
-<div class="container-fluid py-4">
-  <h1 class="h4 mb-3">Laporan Inspeksi</h1>
 
-  <form method="get" class="card shadow-sm p-3 mb-3">
-    <div class="row g-2">
-      <div class="col-md-2"><label class="form-label small">Dari</label>
-        <input type="date" name="from" value="<?= e($fromDate) ?>" class="form-control"></div>
-      <div class="col-md-2"><label class="form-label small">Sampai</label>
-        <input type="date" name="to" value="<?= e($toDate) ?>" class="form-control"></div>
-      <div class="col-md-3"><label class="form-label small">Bangunan</label>
-        <select name="building_id" class="form-select">
-          <option value="">— Semua —</option>
-          <?php foreach ($buildings as $b): ?>
-            <option value="<?= (int)$b['id'] ?>" <?= $buildingId === (int)$b['id'] ? 'selected' : '' ?>>
-              <?= e($b['code'] . ' — ' . $b['name']) ?>
-            </option>
-          <?php endforeach; ?>
-        </select></div>
-      <div class="col-md-2"><label class="form-label small">Status</label>
-        <select name="status" class="form-select">
-          <option value="">— Semua —</option>
-          <?php foreach ($allowedStatus as $st): ?>
-            <option value="<?= $st ?>" <?= $status === $st ? 'selected' : '' ?>><?= str_replace('_',' ',$st) ?></option>
-          <?php endforeach; ?>
-        </select></div>
-      <div class="col-md-2"><label class="form-label small">Prioritas Ada</label>
-        <select name="priority" class="form-select">
-          <option value="">— Semua —</option>
-          <?php foreach ($allowedPriority as $p): ?>
-            <option value="<?= $p ?>" <?= $priority === $p ? 'selected' : '' ?>><?= strtoupper($p) ?></option>
-          <?php endforeach; ?>
-        </select></div>
-      <div class="col-md-1 d-flex align-items-end">
-        <button class="btn btn-primary w-100"><i class="fas fa-search"></i></button>
-      </div>
+<div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4">
+    <div>
+        <h4 class="fw-bold mb-1">Arsip Laporan Inspeksi Resmi</h4>
+        <p class="text-muted small mb-0">Daftar laporan hasil pemeriksaan kelaikan yang telah diverifikasi dan disetujui untuk dicetak.</p>
     </div>
-    <div class="mt-2 d-flex gap-2">
-      <a class="btn btn-sm btn-outline-success"
-         href="?<?= e(http_build_query(array_merge($_GET, ['export'=>'csv']))) ?>">
-        <i class="fas fa-file-csv"></i> Ekspor CSV
-      </a>
-      <a class="btn btn-sm btn-outline-secondary"
-         href="<?= BASE_URL ?>/admin/reports/print.php?<?= e(http_build_query($_GET)) ?>"
-         target="_blank">
-        <i class="fas fa-print"></i> Cetak Laporan
-      </a>
+    <div>
+        <a href="<?= BASE_URL ?>public/reports/generate.php" target="_blank" class="btn btn-outline-primary shadow-sm">
+            <i class="bi bi-box-arrow-up-right me-1"></i> Buka Portal Cetak Publik
+        </a>
     </div>
-  </form>
-
-  <div class="card shadow-sm">
-    <div class="table-responsive">
-      <table class="table table-hover mb-0 align-middle">
-        <thead class="table-light">
-          <tr><th>No Inspeksi</th><th>Bangunan</th><th>Petugas</th><th>Judul</th>
-              <th>Tanggal</th><th>Status</th><th>#Temuan</th><th>Prioritas</th><th></th></tr>
-        </thead>
-        <tbody>
-        <?php if (!$rows): ?>
-          <tr><td colspan="9" class="text-center text-muted py-4">Tidak ada data sesuai filter.</td></tr>
-        <?php else: foreach ($rows as $r): ?>
-          <tr>
-            <td><?= e($r['inspection_number']) ?></td>
-            <td><?= e($r['building_name']) ?></td>
-            <td><?= e($r['assignee_name']) ?></td>
-            <td><?= e($r['title']) ?></td>
-            <td><?= e(format_tanggal($r['scheduled_date'])) ?></td>
-            <td><?= e(str_replace('_',' ',$r['status'])) ?></td>
-            <td><?= (int)$r['findings_count'] ?></td>
-            <td><?= (int)$r['priority_findings'] ?></td>
-            <td class="text-end">
-              <a href="<?= BASE_URL ?>/admin/reports/detail.php?id=<?= (int)$r['id'] ?>"
-                 class="btn btn-sm btn-outline-primary">Detail</a>
-            </td>
-          </tr>
-        <?php endforeach; endif; ?>
-        </tbody>
-      </table>
-    </div>
-  </div>
 </div>
-<?php require_once __DIR__ . '/../../includes/footer.php'; ?>
+
+<div class="card border-0 shadow-sm mb-4">
+    <div class="card-body py-3">
+        <form method="GET" class="row g-2 align-items-center">
+            <div class="col-md-4">
+                <div class="input-group">
+                    <span class="input-group-text bg-light border-end-0"><i class="bi bi-search text-muted"></i></span>
+                    <input type="text" name="search" class="form-control border-start-0 bg-light" placeholder="Cari nomor, bangunan, atau petugas..." value="<?= htmlspecialchars($search) ?>">
+                </div>
+            </div>
+            <div class="col-md-5">
+                <div class="input-group">
+                    <span class="input-group-text bg-light">Tgl Approve:</span>
+                    <input type="date" name="start_date" class="form-control bg-light" value="<?= htmlspecialchars($start_date) ?>">
+                    <span class="input-group-text bg-light">-</span>
+                    <input type="date" name="end_date" class="form-control bg-light" value="<?= htmlspecialchars($end_date) ?>">
+                </div>
+            </div>
+            <div class="col-md-3 d-flex gap-2">
+                <button type="submit" class="btn btn-dark w-100">Filter</button>
+                <?php if ($search !== '' || $start_date !== '' || $end_date !== ''): ?>
+                    <a href="index.php" class="btn btn-outline-danger" title="Reset"><i class="bi bi-x-lg"></i></a>
+                <?php endif; ?>
+            </div>
+        </form>
+    </div>
+</div>
+
+<div class="card border-0 shadow-sm">
+    <div class="card-header bg-white py-3 border-bottom d-flex justify-content-between align-items-center">
+        <h5 class="mb-0 fw-semibold text-dark">Laporan Disetujui (Approved)</h5>
+        <span class="badge bg-success bg-opacity-10 text-success border border-success-subtle"><?= $totalApproved ?> Laporan Terverifikasi</span>
+    </div>
+    <div class="card-body p-0">
+        <div class="table-responsive">
+            <table class="table table-hover align-middle mb-0">
+                <thead class="table-light">
+                    <tr>
+                        <th class="ps-4">No. Inspeksi</th>
+                        <th>Bangunan & Kategori</th>
+                        <th>Petugas Pelapor</th>
+                        <th>Tgl. Disetujui</th>
+                        <th>Temuan Kerusakan</th>
+                        <th class="text-end pe-4">Aksi</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <?php if (empty($reports)): ?>
+                        <tr>
+                            <td colspan="6" class="text-center py-5 text-muted">
+                                <i class="bi bi-file-earmark-x fs-1 d-block mb-3 opacity-50"></i>
+                                Tidak ada laporan inspeksi yang sesuai dengan kriteria filter.
+                            </td>
+                        </tr>
+                    <?php else: ?>
+                        <?php foreach ($reports as $r): ?>
+                        <tr>
+                            <td class="ps-4">
+                                <span class="font-monospace text-primary fw-bold small"><?= htmlspecialchars($r['inspection_number']) ?></span>
+                                <div class="small text-muted"><?= htmlspecialchars($r['title'] ?: 'Inspeksi Kelaikan') ?></div>
+                            </td>
+                            <td>
+                                <div class="fw-bold text-dark"><?= htmlspecialchars($r['building_name']) ?></div>
+                                <span class="badge bg-light text-muted border small"><?= htmlspecialchars($r['building_type'] ?: 'Umum') ?></span>
+                            </td>
+                            <td>
+                                <div class="fw-medium text-dark"><i class="bi bi-person text-primary me-1"></i><?= htmlspecialchars($r['user_name']) ?></div>
+                            </td>
+                            <td>
+                                <div class="fw-semibold text-success"><i class="bi bi-check-circle me-1"></i><?= date('d M Y', strtotime($r['approved_at'])) ?></div>
+                                <small class="text-muted"><?= date('H:i', strtotime($r['approved_at'])) ?> WIB</small>
+                            </td>
+                            <td>
+                                <?php if ($r['findings_count'] > 0): ?>
+                                    <span class="badge bg-warning bg-opacity-10 text-dark border border-warning-subtle">
+                                        <?= $r['findings_count'] ?> Temuan Kerusakan
+                                    </span>
+                                <?php else: ?>
+                                    <span class="badge bg-success bg-opacity-10 text-success border border-success-subtle">
+                                        Nihil Kerusakan
+                                    </span>
+                                <?php endif; ?>
+                            </td>
+                            <td class="text-end pe-4">
+                                <div class="btn-group">
+                                    <a href="detail.php?id=<?= $r['id'] ?>" class="btn btn-sm btn-outline-info" title="Lihat Rincian Laporan">
+                                        <i class="bi bi-eye"></i> Detail
+                                    </a>
+                                    <a href="print.php?id=<?= $r['id'] ?>" target="_blank" class="btn btn-sm btn-dark" title="Cetak Lembar Resmi">
+                                        <i class="bi bi-printer me-1"></i> Cetak
+                                    </a>
+                                </div>
+                            </td>
+                        </tr>
+                        <?php endforeach; ?>
+                    <?php endif; ?>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<?php include __DIR__ . '/../../includes/footer.php'; ?>
