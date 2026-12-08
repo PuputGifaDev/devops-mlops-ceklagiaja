@@ -1,52 +1,21 @@
-<?php declare(strict_types=1); ?>
+            </div> <!-- End .container-fluid -->
+        </div> <!-- End .app-content -->
+    </main>
+</div> <!-- End .app-wrapper -->
 
-    <!-- Penutup dari .page-container dan .main-content yang dibuka di sidebar -->
-        </div><!-- /.page-container -->
-    </main><!-- /.main-content -->
+<!-- Core JS -->
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.8/dist/js/bootstrap.bundle.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/admin-lte@4.10.0/dist/js/adminlte.min.js"></script>
 
-</div><!-- /.app-layout -->
+<!-- Custom JS Global -->
+<script src="<?= BASE_URL ?>assets/js/app.js"></script>
 
-<!-- Backdrop untuk sidebar mobile -->
-<div class="sidebar-backdrop"></div>
-
-<!-- Scripts -->
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<script src="<?= BASE_URL ?>/assets/js/app.js"></script>
-
-<?php if (!empty($extraScripts)): ?>
-    <?php foreach ((array)$extraScripts as $src): ?>
-        <script src="<?= e($src) ?>"></script>
+<!-- Page Specific JS -->
+<?php if (isset($pageScript)): ?>
+    <?php foreach ((array)$pageScript as $script): ?>
+        <script src="<?= BASE_URL ?>assets/js/<?= $script ?>"></script>
     <?php endforeach; ?>
 <?php endif; ?>
-
-<!-- Toast Container -->
-<div class="toast-container position-fixed bottom-0 end-0 p-3" style="z-index: 1060;">
-    <?php if ($m = flash('success')): ?>
-        <div class="app-toast alert alert-success alert-dismissible-auto shadow-sm" role="alert">
-            <i class="fa-solid fa-circle-check me-2"></i><?= e($m) ?>
-        </div>
-    <?php endif; ?>
-    
-    <?php if ($m = flash('error')): ?>
-        <div class="app-toast alert alert-danger alert-dismissible-auto shadow-sm" role="alert">
-            <i class="fa-solid fa-circle-exclamation me-2"></i><?= e($m) ?>
-        </div>
-    <?php endif; ?>
-</div>
-
-<script>
-    // Auto-hide Toast (opsional, jika tidak ditangani oleh app.js)
-    document.addEventListener('DOMContentLoaded', () => {
-        const toasts = document.querySelectorAll('.alert-dismissible-auto');
-        toasts.forEach(toast => {
-            setTimeout(() => {
-                toast.classList.add('fade');
-                setTimeout(() => toast.remove(), 300);
-            }, 4000);
-        });
-    });
-</script>
 
 </body>
 </html>
