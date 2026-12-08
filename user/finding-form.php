@@ -1,171 +1,190 @@
 <?php
-declare(strict_types=1);
-require_once __DIR__ . '/../includes/auth.php';
-require_role('user');
-require_once __DIR__ . '/../config/database.php';
-require_once __DIR__ . '/../includes/csrf.php';
+require_once __DIR__ . '/../config/app.php';
+requireRole('user');
 
-$userId = (int)($_SESSION['user_id'] ?? 0);
-$findingId = (int)($_GET['id'] ?? 0);
-$inspectionIdParam = (int)($_GET['inspection_id'] ?? 0);
+$ins_id = (int)($_GET['inspection_id'] ?? 0);
 
-// Ambil daftar inspeksi yang boleh diisi (status mengizinkan edit)
-$stmt = $pdo->prepare(
-    "SELECT id, inspection_number, title, status
-     FROM inspections
-     WHERE assigned_user_id = :uid
-       AND status IN ('scheduled','in_progress','revision')
-     ORDER BY scheduled_date DESC"
-);
-$stmt->execute(['uid' => $userId]);
-$myInspections = $stmt->fetchAll();
+// Validasi akses
+$stmtCheck = $pdo->prepare("
+    SELECT i.*, b.name AS building_name 
+    FROM inspections i 
+    JOIN buildings b ON b.id = i.building_id 
+    WHERE i.id = ? AND i.assigned_user_id = ? AND i.status IN ('in_progress', 'revision', 'scheduled')
+");
+$stmtCheck->execute([$ins_id, $_SESSION['user_id']]);
+$ins = $stmtCheck->fetch();
 
-$finding = [
-    'id' => 0, 'inspection_id' => $inspectionIdParam, 'detail_id' => null,
-    'title' => '', 'location_description' => '', 'description' => '',
-    'priority' => 'medium', 'recommendation' => '',
-];
-$photos = [];
-
-if ($findingId > 0) {
-    // Pastikan kepemilikan
-    $stmt = $pdo->prepare(
-        "SELECT f.* FROM inspection_findings f
-         JOIN inspections i ON i.id = f.inspection_id
-         WHERE f.id = :id AND i.assigned_user_id = :uid"
-    );
-    $stmt->execute(['id' => $findingId, 'uid' => $userId]);
-    $row = $stmt->fetch();
-    if (!$row) { http_response_code(403); exit('Temuan tidak ditemukan atau bukan milik Anda.'); }
-    $finding = $row;
-
-    // Jika inspeksi sudah submitted/approved, larang edit
-    $stmt = $pdo->prepare("SELECT status FROM inspections WHERE id = ?");
-    $stmt->execute([(int)$finding['inspection_id']]);
-    $insStatus = $stmt->fetchColumn();
-    if (in_array($insStatus, ['pending_review','approved','cancelled'], true)) {
-        flash('error', 'Inspeksi sudah dikirim. Temuan tidak dapat diubah.');
-        redirect('/user/findings.php');
-    }
-
-    $stmt = $pdo->prepare("SELECT * FROM finding_photos WHERE finding_id = ? ORDER BY id");
-    $stmt->execute([$findingId]);
-    $photos = $stmt->fetchAll();
+if (!$ins) {
+    echo "<div class='container mt-5'><div class='alert alert-danger'>Akses ditolak atau form inspeksi sudah dikunci.</div><a href='schedules.php' class='btn btn-primary'>Kembali ke Jadwal</a></div>";
+    include __DIR__ . '/../includes/footer.php';
+    exit;
 }
 
-$pageTitle = $findingId ? 'Ubah Temuan' : 'Catat Temuan';
-require_once __DIR__ . '/../includes/header.php';
-require_once __DIR__ . '/../includes/user-sidebar.php';
+// Ambil checklist items untuk dropdown opsional
+$stmtDetails = $pdo->prepare("
+    SELECT d.id, c.item_name, k.name AS category_name
+    FROM inspection_details d
+    JOIN checklist_items c ON c.id = d.checklist_item_id
+    JOIN inspection_categories k ON k.id = c.category_id
+    WHERE d.inspection_id = ?
+    ORDER BY k.sort_order, c.sort_order
+");
+$stmtDetails->execute([$ins_id]);
+$detailsList = $stmtDetails->fetchAll();
+
+// PROSES SIMPAN
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    verifyCsrf();
+    $title = trim($_POST['title'] ?? '');
+    $loc = trim($_POST['location_description'] ?? '');
+    $desc = trim($_POST['description'] ?? '');
+    $priority = $_POST['priority'] ?? 'medium';
+    $rec = trim($_POST['recommendation'] ?? '');
+    $detailId = !empty($_POST['detail_id']) ? (int)$_POST['detail_id'] : null;
+
+    if (empty($title) || empty($loc) || empty($desc)) {
+        setFlash('danger', 'Judul, Lokasi Spesifik, dan Deskripsi Kerusakan wajib diisi.');
+    } else {
+        try {
+            $pdo->beginTransaction();
+
+            $stmt = $pdo->prepare("
+                INSERT INTO inspection_findings 
+                (inspection_id, detail_id, title, location_description, description, priority, recommendation, follow_up_status, created_at) 
+                VALUES (?, ?, ?, ?, ?, ?, ?, 'open', NOW())
+            ");
+            $stmt->execute([$ins_id, $detailId, $title, $loc, $desc, $priority, $rec]);
+            $findingId = $pdo->lastInsertId();
+
+            // Handle Upload Foto
+            $uploadDir = __DIR__ . '/../public/uploads/';
+            if (!is_dir($uploadDir)) {
+                mkdir($uploadDir, 0777, true);
+            }
+
+            if (!empty($_FILES['photos']['name'][0])) {
+                $allowedExtensions = ['jpg', 'jpeg', 'png', 'webp'];
+                $totalFiles = count($_FILES['photos']['name']);
+
+                for ($i = 0; $i < $totalFiles; $i++) {
+                    if ($_FILES['photos']['error'][$i] === UPLOAD_ERR_OK) {
+                        $origName = $_FILES['photos']['name'][$i];
+                        $tmpName = $_FILES['photos']['tmp_name'][$i];
+                        $ext = strtolower(pathinfo($origName, PATHINFO_EXTENSION));
+
+                        if (in_array($ext, $allowedExtensions)) {
+                            $uniqueName = 'finding_' . $findingId . '_' . time() . '_' . $i . '.' . $ext;
+                            $destination = $uploadDir . $uniqueName;
+
+                            if (move_uploaded_file($tmpName, $destination)) {
+                                $stmtPhoto = $pdo->prepare("
+                                    INSERT INTO finding_photos 
+                                    (finding_id, file_path, original_name, caption, uploaded_by, created_at) 
+                                    VALUES (?, ?, ?, ?, ?, NOW())
+                                ");
+                                $stmtPhoto->execute([$findingId, $uniqueName, $origName, $title, $_SESSION['user_id']]);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Catat activity log
+            $stmtLog = $pdo->prepare("INSERT INTO activity_logs (user_id, action, entity_type, entity_id, description, ip_address, created_at) VALUES (?, 'CREATE', 'inspection_findings', ?, ?, ?, NOW())");
+            $stmtLog->execute([$_SESSION['user_id'], $findingId, "Petugas " . currentUserName() . " melaporkan temuan kerusakan: $title", $_SERVER['REMOTE_ADDR'] ?? '127.0.0.1']);
+
+            $pdo->commit();
+            setFlash('success', 'Temuan kerusakan dan foto bukti berhasil disimpan.');
+            header("Location: findings.php?inspection_id=$ins_id");
+            exit;
+        } catch (PDOException $e) {
+            $pdo->rollBack();
+            setFlash('danger', 'Gagal menyimpan temuan: ' . $e->getMessage());
+        }
+    }
+}
+
+$pageTitle = 'Catat Temuan Kerusakan';
+include __DIR__ . '/../includes/header.php';
 ?>
-<style>
-.photo-thumb { width:96px; height:96px; object-fit:cover; border-radius:8px; cursor:zoom-in; border:1px solid #e5e7eb; }
-.photo-list { display:flex; gap:.5rem; flex-wrap:wrap; }
-.modal-img { max-width:100%; max-height:80vh; }
-</style>
 
-<div class="container-fluid py-4">
-  <h1 class="h4 mb-3"><?= e($pageTitle) ?></h1>
+<div class="row justify-content-center">
+    <div class="col-lg-8">
+        <div class="card border-0 shadow-sm">
+            <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+                <div>
+                    <h5 class="mb-0 fw-bold text-dark"><i class="bi bi-camera-fill text-danger me-2"></i>Form Catat Temuan Kerusakan</h5>
+                    <small class="text-muted">Bangunan: <b><?= esc($ins['building_name']) ?></b></small>
+                </div>
+                <a href="findings.php?inspection_id=<?= $ins_id ?>" class="btn btn-light border btn-sm">Batal</a>
+            </div>
+            <div class="card-body p-4">
+                <form method="POST" enctype="multipart/form-data">
+                    <input type="hidden" name="csrf_token" value="<?= csrfToken() ?>">
+                    
+                    <div class="mb-3">
+                        <label class="form-label fw-semibold">Judul Temuan Kerusakan <span class="text-danger">*</span></label>
+                        <input type="text" name="title" class="form-control" placeholder="Cth: Retak Diagonal pada Balok Utama / Plafon Rembes Air" value="<?= esc($_POST['title'] ?? '') ?>" required>
+                    </div>
 
-  <?php if ($m = flash('error')): ?><div class="alert alert-danger"><?= e($m) ?></div><?php endif; ?>
+                    <div class="row mb-3 g-3">
+                        <div class="col-md-6">
+                            <label class="form-label fw-semibold">Lokasi Spesifik di Bangunan <span class="text-danger">*</span></label>
+                            <input type="text" name="location_description" class="form-control" placeholder="Cth: Lantai 2, Sayap Barat, Depan Lab 201" value="<?= esc($_POST['location_description'] ?? '') ?>" required>
+                        </div>
+                        <div class="col-md-6">
+                            <label class="form-label fw-semibold">Tingkat Prioritas Resiko <span class="text-danger">*</span></label>
+                            <select name="priority" class="form-select" required>
+                                <option value="low" <?= (($_POST['priority'] ?? '') === 'low') ? 'selected' : '' ?>>Rendah (Low - Kosmetik / Minor)</option>
+                                <option value="medium" <?= (($_POST['priority'] ?? 'medium') === 'medium') ? 'selected' : '' ?>>Sedang (Medium - Butuh Perbaikan Terjadwal)</option>
+                                <option value="high" <?= (($_POST['priority'] ?? '') === 'high') ? 'selected' : '' ?>>Tinggi (High - Mengancam Fasilitas / Kelaikan)</option>
+                                <option value="critical" <?= (($_POST['priority'] ?? '') === 'critical') ? 'selected' : '' ?>>Kritis (Critical - Bahaya Struktur & Keselamatan Jiwa)</option>
+                            </select>
+                        </div>
+                    </div>
 
-  <form method="post" action="<?= BASE_URL ?>/actions/finding-action.php"
-        enctype="multipart/form-data" class="card shadow-sm p-4">
-    <?= csrf_field() ?>
-    <input type="hidden" name="id" value="<?= (int)$finding['id'] ?>">
+                    <div class="mb-3">
+                        <label class="form-label fw-semibold">Tautkan ke Item Checklist (Opsional)</label>
+                        <select name="detail_id" class="form-select">
+                            <option value="">-- Tidak Ditautkan ke Checklist Tertentu --</option>
+                            <?php foreach ($detailsList as $dl): ?>
+                                <option value="<?= $dl['id'] ?>">[<?= esc($dl['category_name']) ?>] <?= esc($dl['item_name']) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
 
-    <div class="row g-3">
-      <div class="col-md-6">
-        <label class="form-label">Inspeksi <span class="text-danger">*</span></label>
-        <select name="inspection_id" class="form-select" required>
-          <option value="">— Pilih inspeksi —</option>
-          <?php foreach ($myInspections as $ins): ?>
-            <option value="<?= (int)$ins['id'] ?>"
-              <?= (int)$finding['inspection_id'] === (int)$ins['id'] ? 'selected' : '' ?>>
-              <?= e($ins['inspection_number']) ?> — <?= e($ins['title']) ?>
-            </option>
-          <?php endforeach; ?>
-        </select>
-      </div>
-      <div class="col-md-3">
-        <label class="form-label">Prioritas <span class="text-danger">*</span></label>
-        <select name="priority" class="form-select" required>
-          <?php foreach (['low','medium','high','critical'] as $p): ?>
-            <option value="<?= $p ?>" <?= $finding['priority'] === $p ? 'selected' : '' ?>>
-              <?= strtoupper($p) ?>
-            </option>
-          <?php endforeach; ?>
-        </select>
-      </div>
-      <div class="col-md-3">
-        <label class="form-label">Detail Checklist (opsional)</label>
-        <input type="number" name="detail_id" class="form-control"
-               value="<?= $finding['detail_id'] !== null ? (int)$finding['detail_id'] : '' ?>"
-               placeholder="ID detail">
-      </div>
+                    <div class="mb-3">
+                        <label class="form-label fw-semibold">Deskripsi Kerusakan Terperinci <span class="text-danger">*</span></label>
+                        <textarea name="description" class="form-control" rows="4" placeholder="Jelaskan kondisi fisik kerusakan, panjang/lebar retakan, material yang rusak, atau gejala yang teramati..." required><?= esc($_POST['description'] ?? '') ?></textarea>
+                    </div>
 
-      <div class="col-12">
-        <label class="form-label">Judul Temuan <span class="text-danger">*</span></label>
-        <input name="title" class="form-control" maxlength="180" required
-               value="<?= e($finding['title']) ?>">
-      </div>
-      <div class="col-12">
-        <label class="form-label">Lokasi Kerusakan <span class="text-danger">*</span></label>
-        <input name="location_description" class="form-control" maxlength="255" required
-               value="<?= e($finding['location_description']) ?>"
-               placeholder="Contoh: Lantai 2, dinding sisi barat dekat jendela">
-      </div>
-      <div class="col-12">
-        <label class="form-label">Deskripsi <span class="text-danger">*</span></label>
-        <textarea name="description" rows="4" class="form-control" required><?= e($finding['description']) ?></textarea>
-      </div>
-      <div class="col-12">
-        <label class="form-label">Rekomendasi</label>
-        <textarea name="recommendation" rows="3" class="form-control"><?= e($finding['recommendation']) ?></textarea>
-      </div>
-      <div class="col-12">
-        <label class="form-label">Foto (JPEG/PNG/WebP, maks 5 MB per file)</label>
-        <input type="file" name="photos[]" class="form-control" accept="image/jpeg,image/png,image/webp" multiple>
-        <small class="text-muted">Maksimal 5 foto per simpan.</small>
-      </div>
+                    <div class="mb-4">
+                        <label class="form-label fw-semibold">Saran & Rekomendasi Perbaikan</label>
+                        <textarea name="recommendation" class="form-control" rows="3" placeholder="Saran tindakan perbaikan yang dianjurkan (cth: Injeksi epoxy, perbaikan talang dak, penggantian kabel)..."><?= esc($_POST['recommendation'] ?? '') ?></textarea>
+                    </div>
+
+                    <!-- Upload Foto Dokumentasi -->
+                    <div class="mb-4 p-3 bg-light rounded border">
+                        <label class="form-label fw-semibold d-flex justify-content-between">
+                            <span><i class="bi bi-images text-primary me-1"></i> Upload Foto Dokumentasi Kerusakan</span>
+                            <span class="small text-muted font-normal">Bisa pilih lebih dari 1 foto (JPG, PNG, WebP)</span>
+                        </label>
+                        <input type="file" name="photos[]" class="form-control" multiple accept="image/jpeg,image/png,image/webp">
+                        <div class="form-text mt-1">Unggah foto jarak dekat (close-up) dan jarak pandang luas untuk memperjelas posisi kerusakan.</div>
+                    </div>
+
+                    <div class="d-flex justify-content-between align-items-center pt-3 border-top">
+                        <a href="findings.php?inspection_id=<?= $ins_id ?>" class="btn btn-outline-secondary">
+                            <i class="bi bi-x-circle me-1"></i> Batal
+                        </a>
+                        <button type="submit" class="btn btn-primary px-4 py-2 fw-bold shadow-sm">
+                            <i class="bi bi-save me-1"></i> Simpan Temuan & Foto
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
     </div>
-
-    <?php if ($photos): ?>
-      <hr>
-      <h6 class="mb-2">Foto saat ini</h6>
-      <div class="photo-list">
-        <?php foreach ($photos as $p): ?>
-          <img src="<?= e(UPLOAD_URL . basename($p['file_path'])) ?>"
-               alt="<?= e($p['caption'] ?? '') ?>"
-               class="photo-thumb" data-full="<?= e(UPLOAD_URL . basename($p['file_path'])) ?>">
-        <?php endforeach; ?>
-      </div>
-    <?php endif; ?>
-
-    <div class="mt-4 d-flex gap-2">
-      <button class="btn btn-primary"><i class="fas fa-save"></i> Simpan</button>
-      <a href="<?= BASE_URL ?>/user/findings.php" class="btn btn-light">Batal</a>
-    </div>
-  </form>
 </div>
 
-<!-- Modal pratinjau foto -->
-<div class="modal fade" id="photoModal" tabindex="-1">
-  <div class="modal-dialog modal-dialog-centered modal-lg">
-    <div class="modal-content">
-      <div class="modal-body text-center p-0">
-        <img src="" id="photoModalImg" class="modal-img">
-      </div>
-    </div>
-  </div>
-</div>
-
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
-<script>
-document.addEventListener('click', (e) => {
-  const img = e.target.closest('.photo-thumb');
-  if (!img) return;
-  document.getElementById('photoModalImg').src = img.dataset.full;
-  new bootstrap.Modal(document.getElementById('photoModal')).show();
-});
-</script>
-<?php require_once __DIR__ . '/../includes/footer.php'; ?>
+<?php include __DIR__ . '/../includes/footer.php'; ?>

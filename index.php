@@ -1,11 +1,19 @@
 <?php
-declare(strict_types=1);
-require_once __DIR__ . '/config/app.php';
-require_once __DIR__ . '/includes/helpers.php';
+// Panggil konfigurasi (untuk BASE_URL)
+require_once __DIR__ . '/config/config.php';
 
-if (session_status() === PHP_SESSION_NONE) session_start();
-
-if (!isset($_SESSION['user_id'])) {
-    redirect('login.php');
+// Cek apakah pengunjung sudah login
+if (isset($_SESSION['user_id'])) {
+    // Jika SUDAH login, arahkan ke Dashboard sesuai role
+    if ($_SESSION['role'] === 'admin') {
+        header('Location: ' . BASE_URL . 'admin/dashboard.php');
+    } else {
+        header('Location: ' . BASE_URL . 'user/dashboard.php');
+    }
+} else {
+    // Jika BELUM login (pengunjung publik), arahkan ke Landing Page / Katalog Bangunan
+    // Pastikan folder dan file ini ada sesuai struktur Anda
+    header('Location: ' . BASE_URL . 'public/buildings/index.php');
 }
-redirect($_SESSION['role'] === 'admin' ? 'admin/dashboard.php' : 'user/dashboard.php');
+exit;
+?>

@@ -1,20 +1,29 @@
 <?php
-declare(strict_types=1);
-
 /**
- * Konfigurasi Aplikasi (Statis)
+ * config/config.php
+ * Konfigurasi global aplikasi
  */
-return [
-    'app' => [
-        'name'    => 'Sistem Informasi Inspeksi Bangunan',
-        'short'   => 'SIIB',
-        'version' => '1.1',
-        'env'     => env('APP_ENV', 'development'), // development | production
-    ],
-    'upload' => [
-        'max_size'    => 5 * 1024 * 1024, // 5 MB
-        'allowed_mime'=> ['image/jpeg', 'image/png', 'image/webp'],
-        'dir'         => __DIR__ . '/../uploads/inspeksi/',
-        'url'         => env('APP_URL', 'http://localhost/inspeksi-bangunan') . '/uploads/inspeksi/',
-    ],
-];
+
+require_once __DIR__ . '/env.php';
+
+// Zona Waktu
+date_default_timezone_set('Asia/Jakarta');
+
+// Informasi Aplikasi
+define('APP_NAME', $_ENV['APP_NAME'] ?? 'Sistem Informasi Inspeksi Bangunan');
+define('BASE_URL', $_ENV['BASE_URL'] ?? 'http://localhost/inspeksi-bangunan/');
+
+// Konfigurasi Upload
+define('UPLOAD_DIR', __DIR__ . '/../uploads/');
+define('MAX_FILE_SIZE', 5 * 1024 * 1024); // 5 MB
+
+// Error Reporting (Ubah ke 0 saat Production)
+ini_set('display_errors', 1);
+ini_set('display_startup_errors', 1);
+error_reporting(E_ALL);
+
+// Memulai Session secara global jika belum dimulai
+if (session_status() === PHP_SESSION_NONE) {
+    session_start();
+}
+?>

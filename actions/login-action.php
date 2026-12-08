@@ -1,44 +1,49 @@
 <?php
-declare(strict_types=1);
 require_once __DIR__ . '/../config/database.php';
-require_once __DIR__ . '/../includes/auth.php';
 require_once __DIR__ . '/../includes/csrf.php';
+require_once __DIR__ . '/../includes/helpers.php';
 
-if ($_SERVER['REQUEST_METHOD'] !== 'POST') redirect('/login.php');
-verify_csrf();
-
-$identifier = trim($_POST['username'] ?? '');
-$password   = $_POST['password'] ?? '';
-
-if ($identifier === '' || $password === '') {
-    flash('error', 'Username/email dan password wajib diisi.');
-    flash('old_username', $identifier); redirect('/login.php');
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    header('Location: ../login.php');
+    exit;
 }
 
-$stmt = $pdo->prepare('SELECT id, name, username, email, password_hash, role, is_active FROM users WHERE username = :i OR email = :i LIMIT 1');
-$stmt->execute(['i' => $identifier]);
+verifyCsrf();
+
+$username = trim($_POST['username'] ?? '');
+$password = $_POST['password'] ?? '';
+
+if (empty($username) || empty($password)) {
+    setFlash('danger', 'Username dan password wajib diisi.');
+    header('Location: ../login.php');
+    exit;
+}
+
+$stmt = $pdo->prepare("SELECT * FROM users WHERE (username = :u OR email = :e) AND is_active = 1 LIMIT 1");
+$stmt->execute(['u' => $username, 'e' => $username]);
 $user = $stmt->fetch();
 
-$valid = $user && password_verify($password, $user['password_hash']);
+if ($user && password_verify($password, $user['password_hash'])) {
+    session_regenerate_id(true);
+    
+    $_SESSION['user_id'] = (int) $user['id'];
+    $_SESSION['name']    = $user['name'];
+    $_SESSION['role']    = $user['role'];
+    $_SESSION['last_login'] = time();
 
-if (!$valid) {
-    flash('error', 'Username/email atau password salah.');
-    flash('old_username', $identifier); redirect('/login.php');
+    // Update last login
+    $update = $pdo->prepare("UPDATE users SET last_login_at = NOW() WHERE id = ?");
+    $update->execute([$user['id']]);
+
+    if ($user['role'] === 'admin') {
+        header('Location: ../admin/dashboard.php');
+    } else {
+        header('Location: ../user/dashboard.php');
+    }
+    exit;
 }
 
-if ((int)$user['is_active'] !== 1) {
-    flash('error', 'Akun Anda dinonaktifkan.'); redirect('/login.php');
-}
-
-session_regenerate_id(true);
-$_SESSION['user_id']  = (int) $user['id'];
-$_SESSION['username'] = $user['username'];
-$_SESSION['name']     = $user['name'];
-$_SESSION['role']     = $user['role'];
-
-$pdo->prepare('UPDATE users SET last_login_at = NOW() WHERE id = ?')->execute([$user['id']]);
-log_activity($pdo, 'login', 'user', (int)$user['id'], 'Berhasil login ke sistem');
-
-flash('success', 'Selamat datang, ' . $user['name'] . '.');
-if ($user['role'] === 'admin') redirect('/admin/dashboard.php');
-redirect('/user/dashboard.php');
+setFlash('danger', 'Username/email atau password salah.');
+header('Location: ../login.php');
+exit;
+?>

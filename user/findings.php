@@ -1,134 +1,139 @@
 <?php
-declare(strict_types=1);
-require_once __DIR__ . '/../includes/auth.php';
-require_role('user');
-require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/../config/app.php';
+requireRole('user');
 
-$userId = (int)($_SESSION['user_id'] ?? 0);
+$ins_id = (int)($_GET['inspection_id'] ?? 0);
 
-// Filter opsional
-$filterInspection = (int)($_GET['inspection_id'] ?? 0);
-$filterStatus     = $_GET['status'] ?? '';
-$allowedStatus    = ['open','in_progress','completed','not_actionable'];
-if ($filterStatus !== '' && !in_array($filterStatus, $allowedStatus, true)) $filterStatus = '';
+// Cek akses ke inspeksi ini
+$stmtCheck = $pdo->prepare("
+    SELECT i.*, b.name AS building_name, b.code AS building_code 
+    FROM inspections i 
+    JOIN buildings b ON b.id = i.building_id 
+    WHERE i.id = ? AND i.assigned_user_id = ?
+");
+$stmtCheck->execute([$ins_id, $_SESSION['user_id']]);
+$ins = $stmtCheck->fetch();
 
-$sql = "SELECT f.*, i.inspection_number, i.title AS inspection_title,
-               b.name AS building_name
-        FROM inspection_findings f
-        JOIN inspections i ON i.id = f.inspection_id
-        JOIN buildings b   ON b.id = i.building_id
-        WHERE i.assigned_user_id = :uid";
-$params = ['uid' => $userId];
-if ($filterInspection > 0) { $sql .= " AND f.inspection_id = :iid"; $params['iid'] = $filterInspection; }
-if ($filterStatus !== '')  { $sql .= " AND f.follow_up_status = :st"; $params['st'] = $filterStatus; }
-$sql .= " ORDER BY f.created_at DESC";
+if (!$ins) {
+    echo "<div class='container mt-5'><div class='alert alert-danger'>Akses ditolak atau inspeksi tidak ditemukan.</div><a href='schedules.php' class='btn btn-primary'>Kembali ke Jadwal</a></div>";
+    include __DIR__ . '/../includes/footer.php';
+    exit;
+}
 
-$stmt = $pdo->prepare($sql);
-$stmt->execute($params);
-$findings = $stmt->fetchAll();
+$pageTitle = 'Temuan Kerusakan: ' . $ins['building_name'];
+include __DIR__ . '/../includes/header.php';
 
-// Daftar inspeksi user (untuk dropdown filter)
-$stmt = $pdo->prepare(
-    "SELECT id, inspection_number, title FROM inspections
-     WHERE assigned_user_id = :uid ORDER BY scheduled_date DESC"
-);
-$stmt->execute(['uid' => $userId]);
-$myInspections = $stmt->fetchAll();
+// Ambil temuan
+$stmtF = $pdo->prepare("
+    SELECT f.*, 
+           (SELECT COUNT(*) FROM finding_photos WHERE finding_id = f.id) as photo_count
+    FROM inspection_findings f 
+    WHERE f.inspection_id = ? 
+    ORDER BY CASE f.priority WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END, f.created_at DESC
+");
+$stmtF->execute([$ins_id]);
+$findings = $stmtF->fetchAll();
 
-$pageTitle = 'Temuan Kerusakan';
-require_once __DIR__ . '/../includes/header.php';
-require_once __DIR__ . '/../includes/user-sidebar.php';
+// Ambil semua foto untuk temuan-temuan ini
+$findingIds = array_column($findings, 'id');
+$photosByFinding = [];
+if (!empty($findingIds)) {
+    $inClause = implode(',', array_map('intval', $findingIds));
+    $photos = $pdo->query("SELECT * FROM finding_photos WHERE finding_id IN ($inClause)")->fetchAll();
+    foreach ($photos as $ph) {
+        $photosByFinding[$ph['finding_id']][] = $ph;
+    }
+}
 ?>
-<style>
-.findings-wrap { padding: 1.25rem; }
-.stat-pill { display:inline-block; padding:.15rem .55rem; border-radius:999px; font-size:.75rem; font-weight:600; }
-.pill-open { background:#fee2e2; color:#991b1b; }
-.pill-in_progress { background:#fef3c7; color:#92400e; }
-.pill-completed { background:#dcfce7; color:#166534; }
-.pill-not_actionable { background:#e5e7eb; color:#374151; }
-.badge-low { background:#e0f2fe; color:#075985; }
-.badge-medium { background:#fef9c3; color:#854d0e; }
-.badge-high { background:#fed7aa; color:#9a3412; }
-.badge-critical { background:#fecaca; color:#991b1b; font-weight:700; }
-</style>
 
-<div class="findings-wrap">
-  <div class="d-flex justify-content-between align-items-center mb-3">
-    <h1 class="h4 mb-0">Temuan Kerusakan</h1>
-    <a href="<?= BASE_URL ?>/user/finding-form.php" class="btn btn-primary">
-      <i class="fas fa-plus"></i> Catat Temuan Baru
-    </a>
-  </div>
-
-  <?php if ($m = flash('success')): ?>
-    <div class="alert alert-success alert-dismissible-auto"><?= e($m) ?></div>
-  <?php endif; ?>
-  <?php if ($m = flash('error')): ?>
-    <div class="alert alert-danger alert-dismissible-auto"><?= e($m) ?></div>
-  <?php endif; ?>
-
-  <form method="get" class="row g-2 mb-3">
-    <div class="col-md-5">
-      <select name="inspection_id" class="form-select">
-        <option value="">— Semua inspeksi —</option>
-        <?php foreach ($myInspections as $ins): ?>
-          <option value="<?= (int)$ins['id'] ?>" <?= $filterInspection === (int)$ins['id'] ? 'selected' : '' ?>>
-            <?= e($ins['inspection_number']) ?> — <?= e($ins['title']) ?>
-          </option>
-        <?php endforeach; ?>
-      </select>
+<div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3 mb-4">
+    <div>
+        <a href="inspection-form.php?id=<?= $ins_id ?>" class="btn btn-light border btn-sm mb-1"><i class="bi bi-arrow-left me-1"></i> Kembali ke Form Inspeksi</a>
+        <h4 class="fw-bold mb-0">Temuan Kerusakan Bangunan</h4>
+        <small class="text-muted">Bangunan: <b><?= esc($ins['building_name']) ?></b> | No: <span class="font-monospace fw-bold text-primary"><?= esc($ins['inspection_number']) ?></span></small>
     </div>
-    <div class="col-md-4">
-      <select name="status" class="form-select">
-        <option value="">— Semua status tindak lanjut —</option>
-        <?php foreach ($allowedStatus as $st): ?>
-          <option value="<?= e($st) ?>" <?= $filterStatus === $st ? 'selected' : '' ?>>
-            <?= e(str_replace('_', ' ', $st)) ?>
-          </option>
-        <?php endforeach; ?>
-      </select>
+    <div class="d-flex gap-2">
+        <?php if(in_array($ins['status'], ['in_progress', 'revision', 'scheduled'])): ?>
+            <a href="finding-form.php?inspection_id=<?= $ins_id ?>" class="btn btn-danger fw-bold shadow-sm">
+                <i class="bi bi-plus-lg me-1"></i> Catat Temuan Baru
+            </a>
+        <?php endif; ?>
     </div>
-    <div class="col-md-3">
-      <button class="btn btn-outline-secondary w-100"><i class="fas fa-filter"></i> Terapkan</button>
-    </div>
-  </form>
-
-  <div class="card shadow-sm">
-    <div class="table-responsive">
-      <table class="table table-hover mb-0 align-middle">
-        <thead class="table-light">
-          <tr>
-            <th>Inspeksi</th>
-            <th>Bangunan</th>
-            <th>Judul Temuan</th>
-            <th>Lokasi</th>
-            <th>Prioritas</th>
-            <th>Status</th>
-            <th>Tanggal</th>
-            <th></th>
-          </tr>
-        </thead>
-        <tbody>
-        <?php if (!$findings): ?>
-          <tr><td colspan="8" class="text-center text-muted py-4">Belum ada temuan.</td></tr>
-        <?php else: foreach ($findings as $f): ?>
-          <tr>
-            <td><?= e($f['inspection_number']) ?></td>
-            <td><?= e($f['building_name']) ?></td>
-            <td><?= e($f['title']) ?></td>
-            <td><?= e($f['location_description']) ?></td>
-            <td><span class="badge badge-<?= e($f['priority']) ?>"><?= e(strtoupper($f['priority'])) ?></span></td>
-            <td><span class="stat-pill pill-<?= e($f['follow_up_status']) ?>"><?= e(str_replace('_',' ',$f['follow_up_status'])) ?></span></td>
-            <td><?= e(format_tanggal($f['created_at'], 'd M Y H:i')) ?></td>
-            <td class="text-end">
-              <a href="<?= BASE_URL ?>/user/finding-form.php?id=<?= (int)$f['id'] ?>"
-                 class="btn btn-sm btn-outline-primary">Detail</a>
-            </td>
-          </tr>
-        <?php endforeach; endif; ?>
-        </tbody>
-      </table>
-    </div>
-  </div>
 </div>
-<?php require_once __DIR__ . '/../includes/footer.php'; ?>
+
+<div class="row g-4">
+    <?php if(empty($findings)): ?>
+        <div class="col-12">
+            <div class="card border-0 shadow-sm text-center py-5">
+                <div class="card-body">
+                    <i class="bi bi-shield-check text-success display-4 d-block mb-3"></i>
+                    <h5 class="fw-bold text-dark">Belum Ada Temuan Kerusakan</h5>
+                    <p class="text-muted small mb-3">Belum ada temuan kerusakan yang dicatat pada pemeriksaan bangunan ini.</p>
+                    <?php if(in_array($ins['status'], ['in_progress', 'revision', 'scheduled'])): ?>
+                        <a href="finding-form.php?inspection_id=<?= $ins_id ?>" class="btn btn-primary btn-sm">
+                            <i class="bi bi-plus-circle me-1"></i> Catat Temuan Pertama
+                        </a>
+                    <?php endif; ?>
+                </div>
+            </div>
+        </div>
+    <?php else: ?>
+        <?php foreach($findings as $f): 
+            $fPhotos = $photosByFinding[$f['id']] ?? [];
+            $borderCol = 'secondary';
+            $pBadge = 'secondary';
+            if ($f['priority'] === 'critical') { $borderCol = 'danger'; $pBadge = 'danger'; }
+            elseif ($f['priority'] === 'high') { $borderCol = 'warning'; $pBadge = 'warning text-dark'; }
+            elseif ($f['priority'] === 'medium') { $borderCol = 'info'; $pBadge = 'info text-dark'; }
+        ?>
+            <div class="col-md-6">
+                <div class="card h-100 border-0 shadow-sm border-start border-4 border-<?= $borderCol ?>">
+                    <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+                        <span class="badge bg-<?= $pBadge ?> fw-semibold"><?= strtoupper($f['priority']) ?> PRIORITY</span>
+                        <span class="badge bg-light text-dark border small">Status: <?= strtoupper(str_replace('_', ' ', $f['follow_up_status'])) ?></span>
+                    </div>
+                    <div class="card-body">
+                        <h5 class="fw-bold text-dark mb-2"><?= esc($f['title']) ?></h5>
+                        <div class="small text-danger fw-medium mb-3"><i class="bi bi-geo-alt-fill me-1"></i><?= esc($f['location_description']) ?></div>
+                        
+                        <p class="small text-secondary mb-3"><?= nl2br(esc($f['description'])) ?></p>
+
+                        <?php if($f['recommendation']): ?>
+                            <div class="p-2 rounded bg-light border border-secondary border-opacity-25 small mb-3">
+                                <strong class="text-primary"><i class="bi bi-lightbulb me-1"></i>Rekomendasi:</strong><br>
+                                <?= nl2br(esc($f['recommendation'])) ?>
+                            </div>
+                        <?php endif; ?>
+
+                        <!-- Foto Dokumentasi -->
+                        <?php if (!empty($fPhotos)): ?>
+                            <div class="pt-2 border-top">
+                                <div class="small text-muted mb-2 fw-semibold"><i class="bi bi-images me-1"></i>Foto Dokumentasi (<?= count($fPhotos) ?>):</div>
+                                <div class="row g-2">
+                                    <?php foreach ($fPhotos as $ph): 
+                                        $imgUrl = BASE_URL . 'serve-upload.php?file=' . urlencode(basename($ph['file_path']));
+                                    ?>
+                                        <div class="col-4">
+                                            <a href="<?= $imgUrl ?>" target="_blank" title="Klik untuk memperbesar">
+                                                <img src="<?= $imgUrl ?>" class="img-fluid rounded border" alt="Foto Temuan" style="height: 80px; width: 100%; object-fit: cover;">
+                                            </a>
+                                        </div>
+                                    <?php endforeach; ?>
+                                </div>
+                            </div>
+                        <?php endif; ?>
+                    </div>
+                    <div class="card-footer bg-white border-top py-2 d-flex justify-content-between align-items-center">
+                        <small class="text-muted"><i class="bi bi-calendar-event me-1"></i><?= date('d M Y H:i', strtotime($f['created_at'])) ?></small>
+                    </div>
+                </div>
+            </div>
+        <?php endforeach; ?>
+    <?php endif; ?>
+</div>
+
+<div class="mt-4 pt-3 border-top d-flex gap-2">
+    <a href="inspection-form.php?id=<?= $ins_id ?>" class="btn btn-secondary"><i class="bi bi-arrow-left me-1"></i> Kembali ke Form Inspeksi</a>
+</div>
+
+<?php include __DIR__ . '/../includes/footer.php'; ?>
